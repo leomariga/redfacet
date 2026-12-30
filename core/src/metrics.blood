@@ -1,0 +1,166 @@
+namespace redfacet
+
+/// For every point of `source`, the distance to the nearest point of `target`.
+pub fn PointCloud.distance_to(source: PointCloud, target: PointCloud) -> Vec<f64> needs { std.tasks.Tasks } fails { Error } {
+    if target.is_empty() { fail .InvalidArgument { message: "the target cloud is empty" } }
+    let tree = KdTree.new(target.points.view_of())
+    let n = source.len()
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0u64, n), 256u64, { (chunk: u64, mut part: [f64]) -> () =>
+        let near: Vec<Neighbor> = []
+        for k in 0u64..part.len() {
+            tree.knn_into(source.points[chunk * 256u64 + k], 1u64, mut near)
+            part[k] = near[0u64].distance_sq.sqrt()
+        }
+    })
+    out
+}
+
+/// For every point, the distance to the closest other point.
+pub fn PointCloud.nearest_neighbor_distances(c: PointCloud) -> Vec<f64> needs { std.tasks.Tasks } {
+    let tree = KdTree.new(c.points.view_of())
+    let n = c.len()
+    let ordered: Vec<f64> = Vec.filled(n, 0.0)
+    std.tasks.par_for_chunks_mut(mut ordered.items.slice_mut(0u64, n), 256u64, { (chunk: u64, mut part: [f64]) -> () =>
+        let near: Vec<Neighbor> = []
+        for k in 0u64..part.len() {
+            tree.knn_into(c.points[tree.order_at(chunk * 256u64 + k)], 2u64, mut near)
+            part[k] = if near.len() > 1u64 { near[1u64].distance_sq.sqrt() } else { 0.0 }
+        }
+    })
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    for k in 0u64..n { out[tree.order_at(k)] = ordered[k] }
+    out
+}
+
+pub struct MeanCovariance {
+    pub mean: math.DVec3
+    pub covariance: Sym3
+}
+
+pub fn PointCloud.mean_and_covariance(c: PointCloud) -> MeanCovariance {
+    let n = c.len()
+    if n == 0u64 { return MeanCovariance { mean: vec3(0.0, 0.0, 0.0), covariance: Sym3.zero() } }
+    // one pass, relative to the first point so that far-away clouds do not lose precision
+    let origin = c.points[0u64]
+    let sx = 0.0
+    let sy = 0.0
+    let sz = 0.0
+    let xx = 0.0
+    let xy = 0.0
+    let xz = 0.0
+    let yy = 0.0
+    let yz = 0.0
+    let zz = 0.0
+    for p in c.points {
+        let x = p.x - origin.x
+        let y = p.y - origin.y
+        let z = p.z - origin.z
+        sx += x
+        sy += y
+        sz += z
+        xx += x * x
+        xy += x * y
+        xz += x * z
+        yy += y * y
+        yz += y * z
+        zz += z * z
+    }
+    let k = 1.0 / n.to_f64()
+    let mx = sx * k
+    let my = sy * k
+    let mz = sz * k
+    MeanCovariance {
+        mean: vec3(origin.x + mx, origin.y + my, origin.z + mz),
+        covariance: Sym3 {
+            xx: xx * k - mx * mx,
+            xy: xy * k - mx * my,
+            xz: xz * k - mx * mz,
+            yy: yy * k - my * my,
+            yz: yz * k - my * mz,
+            zz: zz * k - mz * mz,
+        },
+    }
+}
+
+/// How many standard deviations each point is from the middle of the cloud, taking its shape into
+/// account. Fails for flat or degenerate clouds, whose covariance cannot be inverted.
+pub fn PointCloud.mahalanobis_distances(c: PointCloud) -> Vec<f64> fails { Error } {
+    let stats = c.mean_and_covariance()
+    let e = stats.covariance.eigen()
+    if !(e.values.x > e.values.z * 1.0e-12) { fail .InvalidArgument { message: "the covariance is singular" } }
+    // the inverse covariance, built once from the eigenvectors
+    let i0 = 1.0 / e.values.x
+    let i1 = 1.0 / e.values.y
+    let i2 = 1.0 / e.values.z
+    let a = e.v0
+    let b = e.v1
+    let g = e.v2
+    let xx = a.x * a.x * i0 + b.x * b.x * i1 + g.x * g.x * i2
+    let yy = a.y * a.y * i0 + b.y * b.y * i1 + g.y * g.y * i2
+    let zz = a.z * a.z * i0 + b.z * b.z * i1 + g.z * g.z * i2
+    let xy = 2.0 * (a.x * a.y * i0 + b.x * b.y * i1 + g.x * g.y * i2)
+    let xz = 2.0 * (a.x * a.z * i0 + b.x * b.z * i1 + g.x * g.z * i2)
+    let yz = 2.0 * (a.y * a.z * i0 + b.y * b.z * i1 + g.y * g.z * i2)
+    let mean = stats.mean
+    let out: Vec<f64> = Vec.filled(c.len(), 0.0)
+    let i = 0u64
+    for o in mut out {
+        let p = c.points[i]
+        let x = p.x - mean.x
+        let y = p.y - mean.y
+        let z = p.z - mean.z
+        o = (x * (xx * x + xy * y + xz * z) + y * (yy * y + yz * z) + zz * z * z).sqrt()
+        i += 1u64
+    }
+    out
+}
+
+/// A box turned to any direction: `rotation`'s columns are its axes and `extent` its side lengths.
+pub struct OrientedBox {
+    pub center: math.DVec3
+    pub rotation: math.DMat3
+    pub extent: math.DVec3
+}
+
+/// The box aligned with the principal axes of the points.
+pub fn OrientedBox.from_points(points: [math.DVec3]) -> OrientedBox fails { Error } {
+    if points.len() == 0u64 { fail .InvalidArgument { message: "a box needs points" } }
+    let cloud = PointCloud { points: points.to_vec() }
+    let e = cloud.mean_and_covariance().covariance.eigen()
+    let x = e.v2
+    let y = e.v1
+    let z = x.cross(y) // keeps the axes right-handed
+    let lo = vec3(1.0e300, 1.0e300, 1.0e300)
+    let hi = vec3(-1.0e300, -1.0e300, -1.0e300)
+    for p in points {
+        let local = vec3(p.dot(x), p.dot(y), p.dot(z))
+        lo = lo.min(local)
+        hi = hi.max(local)
+    }
+    let mid = lo.add(hi).scale(0.5)
+    let center = x.scale(mid.x).add(y.scale(mid.y)).add(z.scale(mid.z))
+    OrientedBox { center, rotation: math.DMat3.from_cols(x, y, z), extent: hi.sub(lo) }
+}
+
+pub fn PointCloud.oriented_bounds(c: PointCloud) -> OrientedBox fails { Error } { OrientedBox.from_points(c.points.view_of())? }
+
+pub fn OrientedBox.volume(b: OrientedBox) -> f64 { b.extent.x * b.extent.y * b.extent.z }
+
+/// The eight corners, in the same order as the lines of `LineSet.from_oriented_box`.
+pub fn OrientedBox.corners(b: OrientedBox) -> Vec<math.DVec3> {
+    let out: Vec<math.DVec3> = []
+    for i in 0u32..8u32 {
+        let local = vec3(
+            if (i & 1u32) != 0u32 { 0.5 } else { -0.5 },
+            if (i & 2u32) != 0u32 { 0.5 } else { -0.5 },
+            if (i & 4u32) != 0u32 { 0.5 } else { -0.5 },
+        )
+        out.push(b.center.add(b.rotation.mul_vec3(local.mul(b.extent))))
+    }
+    out
+}
+
+pub fn LineSet.from_oriented_box(b: OrientedBox) -> LineSet {
+    LineSet { points: b.corners(), lines: box_edges() }
+}

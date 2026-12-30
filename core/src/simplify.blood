@@ -1,0 +1,336 @@
+namespace redfacet
+
+/// Merges all the vertices of each cube of side `voxel_size` into their average.
+pub fn TriangleMesh.simplify_vertex_clustering(m: TriangleMesh, voxel_size: f64) -> TriangleMesh fails { Error } {
+    if !(voxel_size > 0.0) { fail .InvalidArgument { message: "voxel_size must be positive" } }
+    m.validate()?
+    let box = m.bounds()
+    if box.max_extent() / voxel_size > 1.0e6 { fail .InvalidArgument { message: "voxel_size is too small for this mesh" } }
+    let origin = box.min.sub(vec3(voxel_size * 0.5, voxel_size * 0.5, voxel_size * 0.5))
+    let size = box.extent()
+    let nx = (size.x / voxel_size).floor().to_u64() + 2u64
+    let ny = (size.y / voxel_size).floor().to_u64() + 2u64
+    let nz = (size.z / voxel_size).floor().to_u64() + 2u64
+    let n = m.vertices.len()
+    // a table with one slot per cell is much faster than hashing, when the grid is small enough
+    let cells = nx.to_f64() * ny.to_f64() * nz.to_f64()
+    let dense = cells <= (8u64 * n + 1024u64).to_f64()
+    let none = 0xffffffffu32
+    let table: Vec<u32> = Vec.filled(if dense { nx * ny * nz } else { 0u64 }, none)
+    let sparse: Map<u64, u32> = Map.with_capacity<u64, u32>(if dense { 0u64 } else { n })
+    let number: Vec<u32> = Vec.filled(n, 0u32)
+    let counts: Vec<u32> = []
+    let out = TriangleMesh {}
+    let colors = m.has_vertex_colors()
+    let scale = 1.0 / voxel_size
+    for i in 0u64..n {
+        let p = m.vertices[i]
+        let x = ((p.x - origin.x) * scale).floor().to_u64()
+        let y = ((p.y - origin.y) * scale).floor().to_u64()
+        let z = ((p.z - origin.z) * scale).floor().to_u64()
+        let key = (x * ny + y) * nz + z
+        let found = if dense { table[key] } else { sparse.lookup(key) ?? none }
+        let at = if found != none {
+            found.to_u64()
+        } else {
+            let next = counts.len()
+            if dense { table[key] = next.to_u32() } else { sparse.insert(key, next.to_u32()) }
+            out.vertices.push(vec3(0.0, 0.0, 0.0))
+            if colors { out.vertex_colors.push(vec3(0.0, 0.0, 0.0)) }
+            counts.push(0u32)
+            next
+        }
+        number[i] = at.to_u32()
+        counts[at] += 1u32
+        out.vertices[at] = out.vertices[at].add(p)
+        if colors { out.vertex_colors[at] = out.vertex_colors[at].add(m.vertex_colors[i]) }
+    }
+    for i in 0u64..counts.len() {
+        let k = 1.0 / counts[i].to_f64()
+        out.vertices[i] = out.vertices[i].scale(k)
+        if colors { out.vertex_colors[i] = out.vertex_colors[i].scale(k) }
+    }
+    out.triangles.reserve(m.triangles.len() / 4u64)
+    for t in m.triangles {
+        let a = number[t[0].to_u64()]
+        let b = number[t[1].to_u64()]
+        let c = number[t[2].to_u64()]
+        if a != b && b != c && a != c { out.triangles.push([a, b, c]) }
+    }
+    out.remove_duplicated_triangles()
+    if m.has_vertex_normals() { out.compute_vertex_normals() }
+    out
+}
+
+// The sum of squared distances to a set of planes: v' A v + 2 b' v + c.
+@derive(Copy)
+priv struct Quadric {
+    a: Sym3
+    b: math.DVec3
+    c: f64
+}
+
+priv fn Quadric.zero() -> Quadric { Quadric { a: Sym3.zero(), b: vec3(0.0, 0.0, 0.0), c: 0.0 } }
+
+priv fn Quadric.plane(n: math.DVec3, d: f64, weight: f64) -> Quadric {
+    Quadric {
+        a: Sym3 {
+            xx: weight * n.x * n.x,
+            xy: weight * n.x * n.y,
+            xz: weight * n.x * n.z,
+            yy: weight * n.y * n.y,
+            yz: weight * n.y * n.z,
+            zz: weight * n.z * n.z,
+        },
+        b: n.scale(weight * d),
+        c: weight * d * d,
+    }
+}
+
+priv fn Quadric.add(p: Quadric, q: Quadric) -> Quadric {
+    Quadric {
+        a: Sym3 {
+            xx: p.a.xx + q.a.xx,
+            xy: p.a.xy + q.a.xy,
+            xz: p.a.xz + q.a.xz,
+            yy: p.a.yy + q.a.yy,
+            yz: p.a.yz + q.a.yz,
+            zz: p.a.zz + q.a.zz,
+        },
+        b: p.b.add(q.b),
+        c: p.c + q.c,
+    }
+}
+
+priv fn Quadric.error(q: Quadric, v: math.DVec3) -> f64 {
+    let a = q.a
+    let av = vec3(a.xx * v.x + a.xy * v.y + a.xz * v.z, a.xy * v.x + a.yy * v.y + a.yz * v.z, a.xz * v.x + a.yz * v.y + a.zz * v.z)
+    v.dot(av) + 2.0 * q.b.dot(v) + q.c
+}
+
+// A candidate contraction of the edge (a, b), valid while neither vertex has changed.
+@derive(Copy)
+priv struct Candidate {
+    cost: f64
+    a: u32
+    b: u32
+    version_a: u32
+    version_b: u32
+}
+
+priv struct Heap {
+    items: Vec<Candidate>
+}
+
+priv fn Heap.push(mut h: Heap, c: Candidate) {
+    h.items.push(c)
+    let i = h.items.len() - 1u64
+    while i > 0u64 {
+        let up = (i - 1u64) / 2u64
+        if h.items[up].cost <= c.cost { break }
+        h.items[i] = h.items[up]
+        i = up
+    }
+    h.items[i] = c
+}
+
+priv fn Heap.pop(mut h: Heap) -> Option<Candidate> {
+    let n = h.items.len()
+    if n == 0u64 { return .None }
+    let top = h.items[0u64]
+    let last = h.items[n - 1u64]
+    h.items.truncate(n - 1u64)
+    let size = n - 1u64
+    if size > 0u64 {
+        let i = 0u64
+        while 2u64 * i + 1u64 < size {
+            let child = 2u64 * i + 1u64
+            if child + 1u64 < size && h.items[child + 1u64].cost < h.items[child].cost { child += 1u64 }
+            if h.items[child].cost >= last.cost { break }
+            h.items[i] = h.items[child]
+            i = child
+        }
+        h.items[i] = last
+    }
+    .Some(top)
+}
+
+// Where the merged vertex should go: the point of least error, or the best of the ends and middle.
+priv fn placement(q: Quadric, p: math.DVec3, r: math.DVec3) -> (math.DVec3, f64) {
+    let a = q.a
+    // solve A v = -b with the cofactors of the symmetric matrix
+    let cxx = a.yy * a.zz - a.yz * a.yz
+    let cxy = a.xz * a.yz - a.xy * a.zz
+    let cxz = a.xy * a.yz - a.xz * a.yy
+    let det = a.xx * cxx + a.xy * cxy + a.xz * cxz
+    let trace = a.xx + a.yy + a.zz
+    if det.abs() > 1.0e-10 * trace * trace * trace {
+        let cyy = a.xx * a.zz - a.xz * a.xz
+        let cyz = a.xy * a.xz - a.xx * a.yz
+        let czz = a.xx * a.yy - a.xy * a.xy
+        let k = -1.0 / det
+        let best = vec3(
+            (cxx * q.b.x + cxy * q.b.y + cxz * q.b.z) * k,
+            (cxy * q.b.x + cyy * q.b.y + cyz * q.b.z) * k,
+            (cxz * q.b.x + cyz * q.b.y + czz * q.b.z) * k,
+        )
+        return (best, q.error(best))
+    }
+    let middle = p.add(r).scale(0.5)
+    let ep = q.error(p)
+    let er = q.error(r)
+    let em = q.error(middle)
+    if em <= ep && em <= er { (middle, em) } else if ep <= er { (p, ep) } else { (r, er) }
+}
+
+priv struct Decimation {
+    vertices: Vec<math.DVec3>
+    colors: Vec<math.DVec3>
+    triangles: Vec<[u32; 3]>
+    alive: Vec<bool>
+    faces: Vec<Vec<u32>> // triangles around each vertex
+    quadrics: Vec<Quadric>
+    version: Vec<u32>
+    heap: Heap
+}
+
+priv fn Decimation.offer(mut d: Decimation, a: u32, b: u32) {
+    let q = d.quadrics[a.to_u64()].add(d.quadrics[b.to_u64()])
+    let (_at, cost) = placement(q, d.vertices[a.to_u64()], d.vertices[b.to_u64()])
+    d.heap.push(Candidate { cost, a, b, version_a: d.version[a.to_u64()], version_b: d.version[b.to_u64()] })
+}
+
+priv fn holds(list: Vec<u32>, v: u32) -> bool {
+    for x in list {
+        if x == v { return true }
+    }
+    false
+}
+
+// Whether moving `v` to `at` would turn over one of its triangles that survives the contraction.
+priv fn Decimation.folds(d: Decimation, v: u32, gone: u32, at: math.DVec3) -> bool {
+    for f32 in d.faces[v.to_u64()] {
+        let f = f32.to_u64()
+        if !d.alive[f] { continue }
+        let t = d.triangles[f]
+        if t[0] == gone || t[1] == gone || t[2] == gone { continue }
+        let p: [math.DVec3; 3] = [d.vertices[t[0].to_u64()], d.vertices[t[1].to_u64()], d.vertices[t[2].to_u64()]]
+        let before = p[1].sub(p[0]).cross(p[2].sub(p[0]))
+        for k in 0u64..3u64 {
+            if t[k] == v { p[k] = at }
+        }
+        let after = p[1].sub(p[0]).cross(p[2].sub(p[0]))
+        if before.dot(after) < 0.0 { return true }
+    }
+    false
+}
+
+/// Quadric error decimation (Garland and Heckbert): collapses the edges that change the shape the
+/// least until at most `target_triangles` remain. Boundaries are preserved.
+pub fn TriangleMesh.simplify_quadric_decimation(m: TriangleMesh, target_triangles: u64) -> TriangleMesh fails { Error } {
+    m.validate()?
+    let n = m.vertices.len()
+    let d = Decimation {
+        vertices: m.vertices.clone(),
+        colors: m.vertex_colors.clone(),
+        triangles: m.triangles.clone(),
+        alive: Vec.filled(m.triangles.len(), true),
+        faces: [Vec.new<u32>() for _ in 0u64..n],
+        quadrics: Vec.filled(n, Quadric.zero()),
+        version: Vec.filled(n, 0u32),
+        heap: Heap { items: [] },
+    }
+    let uses = edge_uses(m)
+    d.heap.items.reserve(uses.len() * 3u64)
+    let remaining = 0u64
+    for f in 0u64..d.triangles.len() {
+        let t = d.triangles[f]
+        if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
+            d.alive[f] = false
+            continue
+        }
+        remaining += 1u64
+        let p0 = d.vertices[t[0].to_u64()]
+        let cross = d.vertices[t[1].to_u64()].sub(p0).cross(d.vertices[t[2].to_u64()].sub(p0))
+        let area = cross.length() * 0.5
+        let normal = cross.normalize_or_zero()
+        let q = Quadric.plane(normal, -normal.dot(p0), area)
+        for v in t {
+            d.faces[v.to_u64()].push(f.to_u32())
+            d.quadrics[v.to_u64()] = d.quadrics[v.to_u64()].add(q)
+        }
+        // a heavy plane through each boundary edge keeps the outline in place
+        for k in 0u64..3u64 {
+            let a = t[k]
+            let b = t[(k + 1u64) % 3u64]
+            if (uses.lookup(edge_key(a, b)) ?? 0u32) != 1u32 { continue }
+            let pa = d.vertices[a.to_u64()]
+            let edge = d.vertices[b.to_u64()].sub(pa)
+            let side = edge.cross(normal).normalize_or_zero()
+            let wall = Quadric.plane(side, -side.dot(pa), area * 10.0)
+            d.quadrics[a.to_u64()] = d.quadrics[a.to_u64()].add(wall)
+            d.quadrics[b.to_u64()] = d.quadrics[b.to_u64()].add(wall)
+        }
+    }
+    for pair in uses.entries() {
+        let a = (pair.0 >> 32u32).to_u32()
+        let b = (pair.0 & 0xffffffffu64).to_u32()
+        if a != b { d.offer(a, b) }
+    }
+    let colored = m.has_vertex_colors()
+    let around: Vec<u32> = []
+    while remaining > target_triangles {
+        let .Some(c) = d.heap.pop() else { break }
+        let a = c.a.to_u64()
+        let b = c.b.to_u64()
+        if d.version[a] != c.version_a || d.version[b] != c.version_b { continue }
+        let q = d.quadrics[a].add(d.quadrics[b])
+        let (at, _cost) = placement(q, d.vertices[a], d.vertices[b])
+        if d.folds(c.a, c.b, at) || d.folds(c.b, c.a, at) { continue }
+        // b is merged into a
+        d.vertices[a] = at
+        d.quadrics[a] = q
+        if colored { d.colors[a] = d.colors[a].add(d.colors[b]).scale(0.5) }
+        d.version[a] += 1u32
+        d.version[b] += 1u32
+        for k in 0u64..d.faces[b].len() {
+            let id = d.faces[b][k]
+            let f = id.to_u64()
+            if !d.alive[f] { continue }
+            let t = d.triangles[f]
+            if t[0] == c.a || t[1] == c.a || t[2] == c.a {
+                d.alive[f] = false
+                remaining -= 1u64
+                continue
+            }
+            for corner in 0u64..3u64 {
+                if t[corner] == c.b { t[corner] = c.a }
+            }
+            d.triangles[f] = t
+            d.faces[a].push(id)
+        }
+        d.faces[b].clear()
+        // drop dead triangles from the list while collecting the neighbours
+        around.clear()
+        let live = 0u64
+        for k in 0u64..d.faces[a].len() {
+            let id = d.faces[a][k]
+            let f = id.to_u64()
+            if !d.alive[f] { continue }
+            d.faces[a][live] = id
+            live += 1u64
+            for v in d.triangles[f] {
+                if v != c.a && !holds(around, v) { around.push(v) }
+            }
+        }
+        d.faces[a].truncate(live)
+        for v in around { d.offer(c.a, v) }
+    }
+    let out = TriangleMesh { vertices: d.vertices.clone(), vertex_colors: d.colors.clone() }
+    for f in 0u64..d.triangles.len() {
+        if d.alive[f] { out.triangles.push(d.triangles[f]) }
+    }
+    out.remove_unreferenced_vertices()
+    if m.has_vertex_normals() { out.compute_vertex_normals() }
+    out
+}

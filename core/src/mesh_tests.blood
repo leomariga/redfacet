@@ -1,0 +1,213 @@
+namespace redfacet
+
+priv fn shapes() -> Vec<TriangleMesh> {
+    [
+        TriangleMesh.box(1.0, 2.0, 3.0),
+        TriangleMesh.tetrahedron(1.0),
+        TriangleMesh.octahedron(1.0),
+        TriangleMesh.icosahedron(1.0),
+        TriangleMesh.sphere(1.0, 20u64),
+        TriangleMesh.cylinder(1.0, 2.0, 20u64, 4u64),
+        TriangleMesh.cone(1.0, 2.0, 20u64, 3u64),
+    ]
+}
+
+priv fn spread(m: TriangleMesh) -> f64 {
+    let sum = 0.0
+    for p in m.vertices { sum += (p.length() - 1.0) * (p.length() - 1.0) }
+    (sum / m.vertices.len().to_f64()).sqrt()
+}
+
+priv fn smallest(values: Vec<f64>) -> f64 {
+    let low = 1.0e9
+    for v in values { low = std.f64.min(low, v) }
+    low
+}
+
+test "closed shapes are watertight, oriented outwards and have genus zero" {
+    for m in shapes() {
+        m.validate()?
+        assert m.is_watertight()
+        assert m.is_orientable()
+        assert m.euler_poincare_characteristic() == 2i64
+        // outward triangles give a positive signed volume
+        let signed = 0.0
+        for t in m.triangles {
+            let a = m.vertices[t[0].to_u64()]
+            signed += a.dot(m.vertices[t[1].to_u64()].cross(m.vertices[t[2].to_u64()]))
+        }
+        assert signed > 0.0
+    }
+}
+
+test "areas and volumes" {
+    let box = TriangleMesh.box(1.0, 2.0, 3.0)
+    assert (box.surface_area() - 22.0).abs() < 1.0e-12
+    assert (box.volume()? - 6.0).abs() < 1.0e-12
+    let ball = TriangleMesh.sphere(2.0, 60u64)
+    assert (ball.volume()? / (4.0 / 3.0 * std.f64.PI * 8.0) - 1.0).abs() < 0.01
+    assert (ball.surface_area() / (4.0 * std.f64.PI * 4.0) - 1.0).abs() < 0.01
+}
+
+test "torus, mobius strip and open surfaces" {
+    let torus = TriangleMesh.torus(2.0, 0.5, 30u64, 20u64)
+    assert torus.is_watertight()
+    assert torus.euler_poincare_characteristic() == 0i64
+    assert (torus.volume()? / (2.0 * std.f64.PI * 2.0 * std.f64.PI * 0.25) - 1.0).abs() < 0.03
+    let strip = TriangleMesh.mobius(70u64, 10u64, 1.0, 0.5)
+    assert !strip.is_orientable()
+    assert strip.is_edge_manifold(true)
+    assert !strip.is_edge_manifold(false)
+    let open = TriangleMesh.box(1.0, 1.0, 1.0)
+    open.triangles.truncate(10u64)
+    assert !open.is_watertight()
+    let failed = try { let _v = open.volume()?; false } catch { Error.InvalidArgument { .. } => true, Error.Parse { .. } => false, Error.Unsupported { .. } => false }
+    assert failed
+}
+
+test "two tetrahedra that share a vertex are not vertex manifold" {
+    let a = TriangleMesh.tetrahedron(1.0)
+    let b = TriangleMesh.tetrahedron(1.0)
+    b.translate(vec3(5.0, 0.0, 0.0))
+    a.merge(b)
+    assert a.cluster_connected_triangles().sizes.len() == 2u64
+    assert a.is_vertex_manifold()
+    a.triangles[4u64] = [3u32, a.triangles[4u64][1], a.triangles[4u64][2]]
+    assert !a.is_vertex_manifold()
+}
+
+test "orientation is repaired" {
+    let m = TriangleMesh.box(1.0, 1.0, 1.0)
+    let t = m.triangles[5u64]
+    m.triangles[5u64] = [t[0], t[2], t[1]]
+    assert (m.volume()? - 1.0).abs() < 1.0e-12
+    assert m.orient_triangles()
+    assert m.triangles[5u64][1] == t[1]
+}
+
+test "cleanup removes duplicates, degenerate triangles and unused vertices" {
+    let m = TriangleMesh {
+        vertices: [vec3(0.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 0.0), vec3(7.0, 7.0, 7.0)],
+        triangles: [[0u32, 1u32, 2u32], [3u32, 1u32, 2u32], [1u32, 2u32, 0u32], [0u32, 0u32, 1u32]],
+    }
+    m.remove_duplicated_vertices()
+    assert m.vertices.len() == 4u64
+    m.remove_degenerate_triangles()
+    m.remove_duplicated_triangles()
+    assert m.triangles.len() == 1u64
+    m.remove_unreferenced_vertices()
+    assert m.vertices.len() == 3u64
+}
+
+test "smoothing flattens noise, and Taubin keeps the size" {
+    let noisy = TriangleMesh.sphere(1.0, 30u64)
+    let rng = Rng.new(11u64)
+    for p in mut noisy.vertices { p = p.scale(1.0 + (rng.unit() - 0.5) * 0.04) }
+    let before = spread(noisy)
+    let taubin = TriangleMesh {}
+    taubin.merge(noisy)
+    taubin.filter_smooth_taubin(10u64, 0.5, -0.53)
+    assert spread(taubin) < before * 0.6
+    let simple = TriangleMesh {}
+    simple.merge(noisy)
+    simple.filter_smooth_simple(2u64)
+    assert simple.surface_area() < noisy.surface_area()
+    noisy.filter_smooth_laplacian(5u64, 0.5)
+    assert noisy.vertices.len() == taubin.vertices.len()
+}
+
+test "subdivision" {
+    let box = TriangleMesh.box(1.0, 1.0, 1.0)
+    let mid = box.subdivide_midpoint(2u64)
+    assert mid.triangles.len() == 12u64 * 16u64
+    assert mid.is_watertight()
+    assert (mid.volume()? - 1.0).abs() < 1.0e-12
+    let round = box.subdivide_loop(2u64)?
+    assert round.triangles.len() == 12u64 * 16u64
+    assert round.is_watertight()
+    assert round.volume()? < 1.0
+}
+
+test "simplification keeps the shape" {
+    let ball = TriangleMesh.sphere(1.0, 40u64)
+    let few = ball.simplify_quadric_decimation(400u64)?
+    assert few.triangles.len() <= 400u64 && few.triangles.len() > 390u64
+    assert few.is_watertight()
+    for p in few.vertices { assert (p.length() - 1.0).abs() < 0.03 }
+    assert (few.volume()? / ball.volume()? - 1.0).abs() < 0.03
+    let grid = TriangleMesh.box(1.0, 1.0, 1.0).subdivide_midpoint(4u64)
+    let flat = grid.simplify_quadric_decimation(12u64)?
+    assert flat.triangles.len() == 12u64
+    assert (flat.volume()? - 1.0).abs() < 1.0e-9
+    let clustered = ball.simplify_vertex_clustering(0.25)?
+    assert clustered.triangles.len() < ball.triangles.len() / 4u64
+    for p in clustered.vertices { assert (p.length() - 1.0).abs() < 0.1 }
+}
+
+test "sampling stays on the surface, and Poisson disks keep their distance" {
+    provide { std.tasks.PoolTasks } {
+        let ball = TriangleMesh.sphere(1.0, 40u64)
+        ball.compute_vertex_normals()
+        let uniform = ball.sample_points_uniformly(2000u64, 3u64)?
+        assert uniform.len() == 2000u64
+        for i in 0u64..uniform.len() {
+            assert (uniform.points[i].length() - 1.0).abs() < 0.01
+            assert uniform.normals[i].dot(uniform.points[i]) > 0.98
+        }
+        let even = ball.sample_points_poisson_disk(500u64, 5u64, 3u64)?
+        assert even.len() == 500u64
+        let poisson = smallest(even.nearest_neighbor_distances())
+        let random = ball.sample_points_uniformly(500u64, 3u64)?
+        assert poisson > smallest(random.nearest_neighbor_distances()) * 5.0
+    }
+}
+
+test "icp recovers a known motion" {
+    provide { std.tasks.PoolTasks } {
+        let ball = TriangleMesh.torus(1.0, 0.3, 60u64, 40u64)
+        ball.compute_vertex_normals()
+        let target = ball.to_point_cloud()
+        // a lopsided extra piece removes the symmetry of the torus
+        let extra = TriangleMesh.box(0.5, 0.2, 0.3).sample_points_uniformly(600u64, 1u64)?
+        for p in extra.points {
+            target.points.push(p.add(vec3(1.0, 0.0, 0.2)))
+            target.normals.push(vec3(0.0, 0.0, 1.0))
+        }
+        target.estimate_normals(.Knn { k: 15u64 })
+        let still = math.DMat4.from_translation(vec3(0.0, 0.0, 0.0))
+        let axis = vec3(1.0, 1.0, 1.0).normalize_or_zero()
+        // point-to-point locks onto neighbouring points when the motion exceeds their spacing,
+        // so it gets a small one
+        let small = math.DMat4.from_mat3_translation(math.DMat3.from_axis_angle(axis, 0.015), vec3(0.01, -0.008, 0.006))
+        let large = math.DMat4.from_mat3_translation(math.DMat3.from_axis_angle(axis, 0.08), vec3(0.05, -0.04, 0.03))
+        for case in [(IcpMethod.PointToPoint, small), (IcpMethod.PointToPlane, large.clone())] {
+            let source = PointCloud { points: target.points.clone() }
+            source.transform(case.1)
+            let found = registration_icp(source, target, 0.3, still, case.0, IcpCriteria { max_iteration: 100u64 })?
+            assert found.fitness > 0.99
+            let worst = 0.0
+            for i in 0u64..source.len() {
+                worst = std.f64.max(worst, found.transformation.transform_point3(source.points[i]).distance(target.points[i]))
+            }
+            assert worst < 0.01
+        }
+        let source = PointCloud { points: target.points.clone() }
+        source.transform(large)
+        let before = evaluate_registration(source, target, 0.3, still)?
+        assert before.inlier_rmse > 0.01
+    }
+}
+
+test "voxel grid and line sets" {
+    let c = PointCloud { points: [vec3(0.0, 0.0, 0.0), vec3(0.01, 0.0, 0.0), vec3(1.0, 1.0, 1.0)] }
+    let g = VoxelGrid.from_point_cloud(c, 0.1)?
+    assert g.len() == 2u64
+    assert g.contains(vec3(0.0, 0.0, 0.0))
+    assert !g.contains(vec3(0.5, 0.5, 0.5))
+    let m = g.to_triangle_mesh()
+    assert m.triangles.len() == 24u64
+    assert (m.volume()? - 0.002).abs() < 1.0e-12
+    assert LineSet.from_triangle_mesh(TriangleMesh.box(1.0, 1.0, 1.0)).lines.len() == 18u64
+    assert LineSet.from_oriented_box(OrientedBox.from_points(c.points.view_of())?).lines.len() == 12u64
+    assert TriangleMesh.coordinate_frame(1.0, vec3(0.0, 0.0, 0.0)).triangles.len() > 0u64
+}

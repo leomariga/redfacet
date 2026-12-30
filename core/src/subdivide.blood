@@ -1,0 +1,135 @@
+namespace redfacet
+
+// New vertices, one per edge, numbered after the old ones.
+priv struct Midpoints {
+    number: Map<u64, u32>
+    edges: Vec<[u32; 2]>
+}
+
+priv fn Midpoints.of(mut s: Midpoints, base: u64, a: u32, b: u32) -> u32 {
+    let key = edge_key(a, b)
+    if s.number.lookup(key) is .Some(v) { return v }
+    let v = (base + s.edges.len()).to_u32()
+    s.number.insert(key, v)
+    s.edges.push([a, b])
+    v
+}
+
+priv struct Split {
+    triangles: Vec<[u32; 3]>
+    edges: Vec<[u32; 2]>
+}
+
+// Cuts every triangle into four.
+priv fn split_faces(m: TriangleMesh) -> Split {
+    let mids = Midpoints { number: Map.new<u64, u32>(), edges: [] }
+    let base = m.vertices.len()
+    let triangles: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(m.triangles.len() * 4u64)
+    for t in m.triangles {
+        let a = t[0]
+        let b = t[1]
+        let c = t[2]
+        let ab = mids.of(base, a, b)
+        let bc = mids.of(base, b, c)
+        let ca = mids.of(base, c, a)
+        triangles.push([a, ab, ca])
+        triangles.push([ab, b, bc])
+        triangles.push([ca, bc, c])
+        triangles.push([ab, bc, ca])
+    }
+    let Midpoints { edges, .. } = mids
+    Split { triangles, edges }
+}
+
+/// Adds a vertex in the middle of every edge; the shape does not change.
+pub fn TriangleMesh.subdivide_midpoint(m: TriangleMesh, iterations: u64) -> TriangleMesh {
+    let out = TriangleMesh {}
+    out.merge(m)
+    out.triangle_normals.clear()
+    for _ in 0u64..iterations {
+        let split = split_faces(out)
+        let normals = out.has_vertex_normals()
+        let colors = out.has_vertex_colors()
+        for e in split.edges {
+            let a = e[0].to_u64()
+            let b = e[1].to_u64()
+            out.vertices.push(out.vertices[a].add(out.vertices[b]).scale(0.5))
+            if normals { out.vertex_normals.push(out.vertex_normals[a].add(out.vertex_normals[b]).normalize_or_zero()) }
+            if colors { out.vertex_colors.push(out.vertex_colors[a].add(out.vertex_colors[b]).scale(0.5)) }
+        }
+        out.triangles = split.triangles.clone()
+    }
+    out
+}
+
+/// Loop subdivision: cuts every triangle into four and rounds the surface. The mesh should be edge
+/// manifold.
+pub fn TriangleMesh.subdivide_loop(m: TriangleMesh, iterations: u64) -> TriangleMesh fails { Error } {
+    if !m.is_edge_manifold(true) { fail .InvalidArgument { message: "Loop subdivision needs an edge manifold mesh" } }
+    let out = TriangleMesh { vertices: m.vertices.clone(), triangles: m.triangles.clone(), vertex_colors: m.vertex_colors.clone() }
+    for _ in 0u64..iterations { loop_step(mut out) }
+    if m.has_vertex_normals() { out.compute_vertex_normals() }
+    out
+}
+
+priv fn loop_step(mut m: TriangleMesh) {
+    let n = m.vertices.len()
+    let split = split_faces(m)
+    // for each edge: how many triangles use it, and the sum of the corners across from it
+    let uses: Map<u64, u32> = Map.new<u64, u32>()
+    let across: Map<u64, math.DVec3> = Map.new<u64, math.DVec3>()
+    for t in m.triangles {
+        for k in 0u64..3u64 {
+            let key = edge_key(t[k], t[(k + 1u64) % 3u64])
+            uses.insert(key, (uses.lookup(key) ?? 0u32) + 1u32)
+            let opposite = m.vertices[t[(k + 2u64) % 3u64].to_u64()]
+            across.insert(key, (across.lookup(key) ?? vec3(0.0, 0.0, 0.0)).add(opposite))
+        }
+    }
+    // old vertices move towards their neighbours
+    let inner: Vec<math.DVec3> = Vec.filled(n, vec3(0.0, 0.0, 0.0))
+    let degree: Vec<u32> = Vec.filled(n, 0u32)
+    let rim: Vec<math.DVec3> = Vec.filled(n, vec3(0.0, 0.0, 0.0))
+    let rim_degree: Vec<u32> = Vec.filled(n, 0u32)
+    for e in split.edges {
+        let boundary = (uses.lookup(edge_key(e[0], e[1])) ?? 0u32) == 1u32
+        for k in 0u64..2u64 {
+            let v = e[k].to_u64()
+            let other = m.vertices[e[1u64 - k].to_u64()]
+            inner[v] = inner[v].add(other)
+            degree[v] += 1u32
+            if boundary {
+                rim[v] = rim[v].add(other)
+                rim_degree[v] += 1u32
+            }
+        }
+    }
+    let moved: Vec<math.DVec3> = Vec.with_capacity<math.DVec3>(n + split.edges.len())
+    for v in 0u64..n {
+        let p = m.vertices[v]
+        if rim_degree[v] == 2u32 {
+            moved.push(p.scale(0.75).add(rim[v].scale(0.125)))
+        } else if rim_degree[v] > 0u32 || degree[v] == 0u32 {
+            moved.push(p)
+        } else {
+            let k = degree[v].to_f64()
+            let c = 0.375 + 0.25 * (2.0 * std.f64.PI / k).cos()
+            let beta = (0.625 - c * c) / k
+            moved.push(p.scale(1.0 - k * beta).add(inner[v].scale(beta)))
+        }
+    }
+    let colors = m.has_vertex_colors()
+    for e in split.edges {
+        let key = edge_key(e[0], e[1])
+        let a = m.vertices[e[0].to_u64()]
+        let b = m.vertices[e[1].to_u64()]
+        if (uses.lookup(key) ?? 0u32) == 2u32 {
+            moved.push(a.add(b).scale(0.375).add((across.lookup(key) ?? vec3(0.0, 0.0, 0.0)).scale(0.125)))
+        } else {
+            moved.push(a.add(b).scale(0.5))
+        }
+        if colors { m.vertex_colors.push(m.vertex_colors[e[0].to_u64()].add(m.vertex_colors[e[1].to_u64()]).scale(0.5)) }
+    }
+    m.vertices = moved
+    m.triangles = split.triangles.clone()
+}

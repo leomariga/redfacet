@@ -1,0 +1,130 @@
+namespace redfacet
+
+/// `count` points spread evenly over the surface. Normals and colours are interpolated when the mesh
+/// has them.
+pub fn TriangleMesh.sample_points_uniformly(m: TriangleMesh, count: u64, seed: u64) -> PointCloud fails { Error } {
+    let n = m.triangles.len()
+    if n == 0u64 { fail .InvalidArgument { message: "the mesh has no triangles" } }
+    let cumulative: Vec<f64> = Vec.with_capacity<f64>(n)
+    let total = 0.0
+    for f in 0u64..n {
+        total += m.triangle_area(f)
+        cumulative.push(total)
+    }
+    if !(total > 0.0) { fail .InvalidArgument { message: "the mesh has no area" } }
+    let rng = Rng.new(seed)
+    let out = PointCloud {}
+    let normals = m.has_vertex_normals()
+    let colors = m.has_vertex_colors()
+    for _ in 0u64..count {
+        let pick = rng.unit() * total
+        let lo = 0u64
+        let hi = n - 1u64
+        while lo < hi {
+            let mid = (lo + hi) / 2u64
+            if cumulative[mid] <= pick { lo = mid + 1u64 } else { hi = mid }
+        }
+        let t = m.triangles[lo]
+        let r1 = rng.unit().sqrt()
+        let r2 = rng.unit()
+        let wa = 1.0 - r1
+        let wb = r1 * (1.0 - r2)
+        let wc = r1 * r2
+        let a = t[0].to_u64()
+        let b = t[1].to_u64()
+        let c = t[2].to_u64()
+        out.points.push(m.vertices[a].scale(wa).add(m.vertices[b].scale(wb)).add(m.vertices[c].scale(wc)))
+        if normals {
+            out.normals.push(m.vertex_normals[a].scale(wa).add(m.vertex_normals[b].scale(wb)).add(m.vertex_normals[c].scale(wc)).normalize_or_zero())
+        }
+        if colors { out.colors.push(m.vertex_colors[a].scale(wa).add(m.vertex_colors[b].scale(wb)).add(m.vertex_colors[c].scale(wc))) }
+    }
+    out
+}
+
+/// Evenly spaced ("blue noise") samples: draws `count * init_factor` points and removes the most
+/// crowded until `count` remain (Yuksel's sample elimination).
+pub fn TriangleMesh.sample_points_poisson_disk(m: TriangleMesh, count: u64, init_factor: u64, seed: u64) -> PointCloud fails { Error } {
+    if init_factor < 1u64 || count == 0u64 { fail .InvalidArgument { message: "count and init_factor must be positive" } }
+    let start = m.sample_points_uniformly(count * init_factor, seed)?
+    let n = start.len()
+    // the largest radius at which `count` disks could fit on the surface
+    let radius = 2.0 * (m.surface_area() / count.to_f64() / (2.0 * 3.0f64.sqrt())).sqrt()
+    let tree = KdTree.new(start.points.view_of())
+    let weight: Vec<f64> = Vec.filled(n, 0.0)
+    let near: Vec<Neighbor> = []
+    for i in 0u64..n {
+        tree.radius_into(start.points[i], radius, mut near)
+        for nb in near {
+            if nb.index.to_u64() != i { weight[i] += crowding(nb.distance_sq.sqrt(), radius) }
+        }
+    }
+    let alive: Vec<bool> = Vec.filled(n, true)
+    let heap = MaxHeap { items: [] }
+    for i in 0u64..n { heap.push(weight[i], i.to_u32()) }
+    let left = n
+    while left > count {
+        let .Some(top) = heap.pop() else { break }
+        let i = top.1.to_u64()
+        // weights only go down, so an old entry is simply out of date
+        if !alive[i] || top.0 != weight[i] { continue }
+        alive[i] = false
+        left -= 1u64
+        tree.radius_into(start.points[i], radius, mut near)
+        for nb in near {
+            let j = nb.index.to_u64()
+            if !alive[j] || j == i { continue }
+            weight[j] -= crowding(nb.distance_sq.sqrt(), radius)
+            heap.push(weight[j], nb.index)
+        }
+    }
+    let keep: Vec<u32> = []
+    for i in 0u64..n {
+        if alive[i] { keep.push(i.to_u32()) }
+    }
+    start.select_by_index(keep.view_of(), false)
+}
+
+priv fn crowding(distance: f64, radius: f64) -> f64 {
+    let x = 1.0 - std.f64.min(distance, radius) / radius
+    let x2 = x * x
+    let x4 = x2 * x2
+    x4 * x4
+}
+
+priv struct MaxHeap {
+    items: Vec<(f64, u32)>
+}
+
+priv fn MaxHeap.push(mut h: MaxHeap, weight: f64, index: u32) {
+    h.items.push((weight, index))
+    let i = h.items.len() - 1u64
+    while i > 0u64 {
+        let up = (i - 1u64) / 2u64
+        if h.items[up].0 >= weight { break }
+        h.items[i] = h.items[up]
+        i = up
+    }
+    h.items[i] = (weight, index)
+}
+
+priv fn MaxHeap.pop(mut h: MaxHeap) -> Option<(f64, u32)> {
+    let n = h.items.len()
+    if n == 0u64 { return .None }
+    let top = h.items[0u64]
+    let last = h.items[n - 1u64]
+    h.items.truncate(n - 1u64)
+    let size = n - 1u64
+    if size > 0u64 {
+        let i = 0u64
+        while 2u64 * i + 1u64 < size {
+            let child = 2u64 * i + 1u64
+            if child + 1u64 < size && h.items[child + 1u64].0 > h.items[child].0 { child += 1u64 }
+            if h.items[child].0 <= last.0 { break }
+            h.items[i] = h.items[child]
+            i = child
+        }
+        h.items[i] = last
+    }
+    .Some(top)
+}

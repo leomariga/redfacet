@@ -1,0 +1,61 @@
+namespace redfacet
+
+// A cursor over text: whitespace-separated words and lines, without allocating.
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+/// The next word on the current line, or an empty slice at the end of the line or of the data.
+fn word(data: [u8], mut at: u64) -> (u64, u64) {
+    let n = data.len()
+    while at < n && (data[at] == ' ' || data[at] == '\t' || data[at] == '\r') { at += 1u64 }
+    let start = at
+    while at < n && !is_space(data[at]) { at += 1u64 }
+    (start, at)
+}
+
+/// Moves past the end of the current line.
+fn next_line_start(data: [u8], mut at: u64) {
+    let n = data.len()
+    while at < n && data[at] != '\n' { at += 1u64 }
+    if at < n { at += 1u64 }
+}
+
+fn same(data: [u8], span: (u64, u64), text: str) -> bool {
+    if span.1 - span.0 != text.len() { return false }
+    for i in 0u64..text.len() {
+        if data[span.0 + i] != text.byte(i) { return false }
+    }
+    true
+}
+
+fn number(data: [u8], mut at: u64, line: u64) -> f64 fails { Error } {
+    let (a, b) = word(data, mut at)
+    if a == b { fail .Parse { line, message: "a number is missing" } }
+    let value = try { std.num.parse_f64_bytes(data[a..b])? } catch {
+        std.Malformed { .. } => fail .Parse { line, message: "not a number" },
+    }
+    value
+}
+
+fn integer(data: [u8], mut at: u64, line: u64) -> i64 fails { Error } {
+    let v = number(data, mut at, line)?
+    if v != v.floor() { fail .Parse { line, message: "not an integer" } }
+    v.to_i64()
+}
+
+/// Skips blank lines and lines that start with `#`.
+fn skip_blank(data: [u8], mut at: u64, mut line: u64) {
+    let n = data.len()
+    while at < n {
+        let look = at
+        let (a, b) = word(data, mut look)
+        if a < b && data[a] != '#' { return }
+        next_line_start(data, mut at)
+        line += 1u64
+    }
+}
+
+fn count_of(v: i64, line: u64) -> u64 fails { Error } {
+    if v < 0i64 || v > 2000000000i64 { fail .Parse { line, message: "impossible count" } }
+    v.to_u64()
+}

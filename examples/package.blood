@@ -1,0 +1,13 @@
+/// Demo programs: `blood run examples.viewer.main` and `blood run --release examples.anim.main`.
+Package {
+    name: "examples"
+    src: "."
+    caps: [.Fs, .Stdio, .Scheduler, .Env]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "redfacet", source: .Path { path: "../core" }, caps: [.Fs, .Scheduler] },
+        Dep { name: "viz", source: .Path { path: "../view" }, caps: [.Fs, .Stdio, .Scheduler], allow_ffi: true },
+        Dep { name: "math", source: .Blood },
+        Dep { name: "image", source: .Blood },
+    ]
+}

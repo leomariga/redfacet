@@ -1,0 +1,12 @@
+# Changelog
+
+## 0.1.0
+
+First release.
+
+- Point clouds: transforms, downsampling, normals, outlier removal, DBSCAN, plane segmentation,
+  distances and bounding boxes.
+- Triangle meshes: primitives, checks, cleanup, smoothing, subdivision, simplification and sampling.
+- k-d tree, ICP registration, voxel grids.
+- PLY, PCD, XYZ, PTS, OBJ, STL and OFF files.
+- Viewer with an orbit camera, and off-screen rendering to PNG.

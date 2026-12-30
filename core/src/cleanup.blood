@@ -1,0 +1,107 @@
+namespace redfacet
+
+// Keeps the vertices marked in `keep`, in order, and renumbers the triangles. Triangles that used a
+// dropped vertex go too.
+priv fn TriangleMesh.keep_vertices(mut m: TriangleMesh, keep: [bool]) {
+    let gone = 0xffffffffu32
+    let number: Vec<u32> = Vec.filled(m.vertices.len(), gone)
+    let normals = m.has_vertex_normals()
+    let colors = m.has_vertex_colors()
+    let vertices: Vec<math.DVec3> = []
+    let vertex_normals: Vec<math.DVec3> = []
+    let vertex_colors: Vec<math.DVec3> = []
+    for i in 0u64..m.vertices.len() {
+        if !keep[i] { continue }
+        number[i] = vertices.len().to_u32()
+        vertices.push(m.vertices[i])
+        if normals { vertex_normals.push(m.vertex_normals[i]) }
+        if colors { vertex_colors.push(m.vertex_colors[i]) }
+    }
+    let keep_faces: Vec<bool> = []
+    for t in mut m.triangles {
+        let a = number[t[0].to_u64()]
+        let b = number[t[1].to_u64()]
+        let c = number[t[2].to_u64()]
+        keep_faces.push(a != gone && b != gone && c != gone)
+        t = [a, b, c]
+    }
+    m.keep_triangles(keep_faces.view_of())
+    m.vertices = vertices
+    m.vertex_normals = vertex_normals
+    m.vertex_colors = vertex_colors
+}
+
+priv fn TriangleMesh.keep_triangles(mut m: TriangleMesh, keep: [bool]) {
+    let normals = m.has_triangle_normals()
+    let triangles: Vec<[u32; 3]> = []
+    let triangle_normals: Vec<math.DVec3> = []
+    for f in 0u64..m.triangles.len() {
+        if !keep[f] { continue }
+        triangles.push(m.triangles[f])
+        if normals { triangle_normals.push(m.triangle_normals[f]) }
+    }
+    m.triangles = triangles
+    m.triangle_normals = triangle_normals
+}
+
+/// Merges vertices with exactly the same coordinates.
+pub fn TriangleMesh.remove_duplicated_vertices(mut m: TriangleMesh) {
+    let first: Map<PointKey, u32> = Map.new<PointKey, u32>()
+    let keep: Vec<bool> = Vec.filled(m.vertices.len(), false)
+    let same: Vec<u32> = []
+    for i in 0u64..m.vertices.len() {
+        let key = PointKey.of(m.vertices[i])
+        if first.lookup(key) is .Some(j) {
+            same.push(j)
+        } else {
+            first.insert(key, i.to_u32())
+            same.push(i.to_u32())
+            keep[i] = true
+        }
+    }
+    for t in mut m.triangles { t = [same[t[0].to_u64()], same[t[1].to_u64()], same[t[2].to_u64()]] }
+    m.keep_vertices(keep.view_of())
+}
+
+@derive(Copy, Eq, Hash)
+priv struct FaceKey {
+    a: u32
+    b: u32
+    c: u32
+}
+
+/// Drops triangles with the same corners in the same order of rotation.
+pub fn TriangleMesh.remove_duplicated_triangles(mut m: TriangleMesh) {
+    let seen: Set<FaceKey> = Set.with_capacity<FaceKey>(m.triangles.len())
+    let keep: Vec<bool> = Vec.with_capacity<bool>(m.triangles.len())
+    for t in m.triangles {
+        // start each at its smallest corner, keeping the direction
+        let k: u64 = if t[0] <= t[1] && t[0] <= t[2] { 0u64 } else if t[1] <= t[2] { 1u64 } else { 2u64 }
+        keep.push(seen.insert(FaceKey { a: t[k], b: t[(k + 1u64) % 3u64], c: t[(k + 2u64) % 3u64] }))
+    }
+    m.keep_triangles(keep.view_of())
+}
+
+/// Drops triangles that use a vertex twice.
+pub fn TriangleMesh.remove_degenerate_triangles(mut m: TriangleMesh) {
+    let keep: Vec<bool> = [t[0] != t[1] && t[1] != t[2] && t[0] != t[2] for t in m.triangles]
+    m.keep_triangles(keep.view_of())
+}
+
+/// Drops vertices that no triangle uses.
+pub fn TriangleMesh.remove_unreferenced_vertices(mut m: TriangleMesh) {
+    let used: Vec<bool> = Vec.filled(m.vertices.len(), false)
+    for t in m.triangles {
+        for v in t { used[v.to_u64()] = true }
+    }
+    m.keep_vertices(used.view_of())
+}
+
+/// The part of the mesh whose vertices are all inside the box.
+pub fn TriangleMesh.crop(m: TriangleMesh, box: Aabb) -> TriangleMesh {
+    let out = TriangleMesh {}
+    out.merge(m)
+    let keep: Vec<bool> = [box.contains(p) for p in out.vertices]
+    out.keep_vertices(keep.view_of())
+    out
+}

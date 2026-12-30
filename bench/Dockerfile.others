@@ -1,0 +1,10 @@
+# Other 3D libraries, for the second comparison. Kept apart from the Open3D image.
+FROM python:3.12-slim-bookworm
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends g++ libpcl-dev libgl1 libopengl0 libegl1 libglib2.0-0 \
+        libgomp1 libx11-6 libxrender1 libfontconfig1 libxkbcommon0 libdbus-1-3 \
+    && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir numpy==2.2.6 scipy==1.15.3 vtk==9.7.3 pymeshlab==2025.7.post1 libigl==2.6.3 \
+        small_gicp==1.0.1 point-cloud-utils==0.34.0 pykdtree==1.4.3 meshoptimizer==0.2.30a0
+USER 1000:1000
+WORKDIR /work

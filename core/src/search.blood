@@ -1,0 +1,37 @@
+namespace redfacet
+
+/// How neighbours are chosen for normals and other local estimates.
+@derive(Copy)
+pub enum Search {
+    /// The `k` nearest points.
+    Knn { k: u64 }
+    /// Every point within a distance.
+    Radius { radius: f64 }
+    /// At most `max_nn` points within a distance.
+    Hybrid { radius: f64, max_nn: u64 }
+}
+
+pub fn KdTree.search_into(t: KdTree, query: math.DVec3, how: Search, mut out: Vec<Neighbor>) {
+    match how {
+        .Knn { k } => t.knn_into(query, k, mut out),
+        .Radius { radius } => t.radius_into(query, radius, mut out),
+        .Hybrid { radius, max_nn } => t.hybrid_into(query, radius, max_nn, mut out),
+    }
+}
+
+/// The `k` nearest points for many queries at once, on every core. The result holds `k` entries per
+/// query, nearest first: those of query `i` start at `i * k`. `k` must not exceed the tree's size.
+pub fn KdTree.knn_batch(t: KdTree, queries: [math.DVec3], k: u64) -> Vec<Neighbor> needs { std.tasks.Tasks } fails { Error } {
+    if k == 0u64 || k > t.len() { fail .InvalidArgument { message: "k must be between 1 and the number of points" } }
+    let n = queries.len()
+    let out: Vec<Neighbor> = Vec.filled(n * k, Neighbor { index: 0u32, distance_sq: 0.0 })
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0u64, n * k), k * 256u64, { (chunk: u64, mut part: [Neighbor]) -> () =>
+        let near: Vec<Neighbor> = []
+        let first = chunk * 256u64
+        for q in 0u64..part.len() / k {
+            t.knn_into(queries[first + q], k, mut near)
+            for i in 0u64..k { part[q * k + i] = near[i] }
+        }
+    })
+    out
+}

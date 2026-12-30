@@ -1,0 +1,147 @@
+namespace redfacet
+
+@derive(Copy, Eq, Hash)
+priv struct VoxelKey {
+    x: i64
+    y: i64
+    z: i64
+}
+
+/// One point per occupied cube of side `voxel_size`: the average of the points in it, with their
+/// averaged colours and normals.
+pub fn PointCloud.voxel_down_sample(c: PointCloud, voxel_size: f64) -> PointCloud fails { Error } {
+    if !(voxel_size > 0.0) { fail .InvalidArgument { message: "voxel_size must be positive" } }
+    if c.is_empty() { return PointCloud {} }
+    let box = c.bounds()
+    if box.max_extent() / voxel_size > 1.0e12 { fail .InvalidArgument { message: "voxel_size is too small for this cloud" } }
+    let half = voxel_size * 0.5
+    let origin = box.min.sub(vec3(half, half, half))
+    let normals = c.has_normals()
+    let colors = c.has_colors()
+    let slot: Map<VoxelKey, u32> = Map.new<VoxelKey, u32>()
+    let out = PointCloud {}
+    let counts: Vec<u32> = []
+    for i in 0u64..c.len() {
+        let p = c.points[i]
+        let key = VoxelKey {
+            x: ((p.x - origin.x) / voxel_size).floor().to_i64(),
+            y: ((p.y - origin.y) / voxel_size).floor().to_i64(),
+            z: ((p.z - origin.z) / voxel_size).floor().to_i64(),
+        }
+        let at = if slot.lookup(key) is .Some(found) {
+            found.to_u64()
+        } else {
+            let next = counts.len()
+            slot.insert(key, next.to_u32())
+            out.points.push(vec3(0.0, 0.0, 0.0))
+            if normals { out.normals.push(vec3(0.0, 0.0, 0.0)) }
+            if colors { out.colors.push(vec3(0.0, 0.0, 0.0)) }
+            counts.push(0u32)
+            next
+        }
+        counts[at] += 1u32
+        out.points[at] = out.points[at].add(p)
+        if normals { out.normals[at] = out.normals[at].add(c.normals[i]) }
+        if colors { out.colors[at] = out.colors[at].add(c.colors[i]) }
+    }
+    for i in 0u64..counts.len() {
+        let k = 1.0 / counts[i].to_f64()
+        out.points[i] = out.points[i].scale(k)
+        if normals { out.normals[i] = out.normals[i].scale(k) }
+        if colors { out.colors[i] = out.colors[i].scale(k) }
+    }
+    out
+}
+
+/// Every `every_k`-th point, starting with the first.
+pub fn PointCloud.uniform_down_sample(c: PointCloud, every_k: u64) -> PointCloud fails { Error } {
+    if every_k == 0u64 { fail .InvalidArgument { message: "every_k must be at least 1" } }
+    let keep: Vec<u32> = []
+    let i = 0u64
+    while i < c.len() {
+        keep.push(i.to_u32())
+        i += every_k
+    }
+    c.select_by_index(keep.view_of(), false)
+}
+
+/// A random `ratio` (0 to 1) of the points, the same ones for the same `seed`.
+pub fn PointCloud.random_down_sample(c: PointCloud, ratio: f64, seed: u64) -> PointCloud fails { Error } {
+    if !(ratio >= 0.0 && ratio <= 1.0) { fail .InvalidArgument { message: "ratio must be between 0 and 1" } }
+    let n = c.len()
+    let take = (n.to_f64() * ratio).floor().to_u64()
+    let order: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0u64..n { order.push(i.to_u32()) }
+    let rng = Rng.new(seed)
+    for i in 0u64..take {
+        let j = i + rng.below(n - i)
+        let t = order[i]
+        order[i] = order[j]
+        order[j] = t
+    }
+    order.truncate(take)
+    c.select_by_index(order.view_of(), false)
+}
+
+/// `count` points spread as far from each other as possible, starting at `start_index`.
+pub fn PointCloud.farthest_point_down_sample(c: PointCloud, count: u64, start_index: u64) -> PointCloud fails { Error } {
+    let n = c.len()
+    if count > n { fail .InvalidArgument { message: "asked for more points than the cloud has" } }
+    if count == 0u64 { return PointCloud {} }
+    if start_index >= n { fail .InvalidArgument { message: "start_index is out of range" } }
+    // coordinates in their own arrays, so that four distances are computed at once
+    let xs: Vec<f64> = Vec.filled(n, 0.0)
+    let ys: Vec<f64> = Vec.filled(n, 0.0)
+    let zs: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0u64..n {
+        let q = c.points[i]
+        xs[i] = q.x
+        ys[i] = q.y
+        zs[i] = q.z
+    }
+    // distance from each point to the closest one chosen so far
+    let best: Vec<f64> = Vec.filled(n, std.f64.INFINITY)
+    let keep: Vec<u32> = Vec.with_capacity<u32>(count)
+    keep.push(start_index.to_u32())
+    let last = start_index
+    let whole = n - n % 4u64
+    let near = best.items.slice_mut(0u64, n)
+    while keep.len() < count {
+        let from = c.points[last]
+        let fx = std.simd.f64x4.splat(from.x)
+        let fy = std.simd.f64x4.splat(from.y)
+        let fz = std.simd.f64x4.splat(from.z)
+        let far = 0u64
+        let far_d = -1.0
+        let i = 0u64
+        while i < whole {
+            let dx = std.simd.f64x4.sub(std.simd.f64x4.load_slice(xs.view_of(), i), fx)
+            let dy = std.simd.f64x4.sub(std.simd.f64x4.load_slice(ys.view_of(), i), fy)
+            let dz = std.simd.f64x4.sub(std.simd.f64x4.load_slice(zs.view_of(), i), fz)
+            let d = std.simd.f64x4.add(std.simd.f64x4.add(std.simd.f64x4.mul(dx, dx), std.simd.f64x4.mul(dy, dy)), std.simd.f64x4.mul(dz, dz))
+            let nearest = std.simd.f64x4.min(d, std.simd.f64x4.load_slice(near, i))
+            std.simd.f64x4.store_slice(nearest, mut near, i)
+            // only a block that holds a new farthest point is looked at one by one
+            if std.simd.f64x4.reduce_max(nearest) > far_d {
+                for k in i..i + 4u64 {
+                    if near[k] > far_d {
+                        far_d = near[k]
+                        far = k
+                    }
+                }
+            }
+            i += 4u64
+        }
+        for k in whole..n {
+            let d = c.points[k].distance_sq(from)
+            if d < near[k] { near[k] = d }
+            if near[k] > far_d {
+                far_d = near[k]
+                far = k
+            }
+        }
+        keep.push(far.to_u32())
+        last = far
+    }
+    c.select_by_index(keep.view_of(), false)
+}

@@ -1,0 +1,204 @@
+namespace redfacet
+
+/// A neighbour found by a search: its index in the input and its squared distance.
+@derive(Copy)
+pub struct Neighbor {
+    pub index: u32
+    pub distance_sq: f64
+}
+
+@derive(Copy)
+struct KdNode {
+    /// Leaves: the range `start..end` of `KdTree.points`. Inner nodes: `start` is the right child.
+    start: u32
+    end: u32
+    axis: u8 // 0, 1, 2 for inner nodes, 3 for a leaf
+    split: f64
+}
+
+/// A static KD-tree over 3D points. Build it once, then search from any number of threads.
+pub struct KdTree {
+    /// The points reordered so that each leaf is contiguous in memory.
+    priv points: Vec<math.DVec3>
+    priv index: Vec<u32>
+    priv nodes: Vec<KdNode>
+}
+
+const LEAF: u64 = 12
+
+pub fn KdTree.new(input: [math.DVec3]) -> KdTree {
+    let order: Vec<u32> = Vec.with_capacity<u32>(input.len())
+    for i in 0u64..input.len() { order.push(i.to_u32()) }
+    let nodes: Vec<KdNode> = []
+    if input.len() > 0u64 {
+        let all = input.len()
+        build(input, mut order.items.slice_mut(0u64, all), 0u64, all, mut nodes)
+    }
+    let points: Vec<math.DVec3> = Vec.with_capacity<math.DVec3>(input.len())
+    for i in order { points.push(input[i.to_u64()]) }
+    KdTree { points, index: order, nodes }
+}
+
+pub fn KdTree.len(t: KdTree) -> u64 { t.points.len() }
+
+// Builds the subtree of order[start..end] and returns its node number (children follow parents).
+priv fn build(input: [math.DVec3], mut order: [u32], start: u64, end: u64, mut nodes: Vec<KdNode>) -> u32 {
+    let me = nodes.len()
+    if end - start <= LEAF {
+        nodes.push(KdNode { start: start.to_u32(), end: end.to_u32(), axis: 3u8, split: 0.0 })
+        return me.to_u32()
+    }
+    let lo = input[order[start].to_u64()]
+    let hi = lo
+    for i in start + 1u64..end {
+        let p = input[order[i].to_u64()]
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    let size = hi.sub(lo)
+    let axis: u8 = if size.x >= size.y && size.x >= size.z { 0u8 } else if size.y >= size.z { 1u8 } else { 2u8 }
+    let mid = start + (end - start) / 2u64
+    select(input, mut order, start, end, mid, axis)
+    let split = component(input[order[mid].to_u64()], axis)
+    nodes.push(KdNode { start: 0u32, end: 0u32, axis, split })
+    let _left = build(input, mut order, start, mid, mut nodes)
+    let right = build(input, mut order, mid, end, mut nodes)
+    nodes[me].start = right
+    me.to_u32()
+}
+
+// Quickselect: after it, order[mid] holds the value that a full sort along `axis` would put there.
+priv fn select(input: [math.DVec3], mut order: [u32], start: u64, end: u64, mid: u64, axis: u8) {
+    let lo = start
+    let hi = end - 1u64
+    while lo < hi {
+        let a = component(input[order[lo].to_u64()], axis)
+        let b = component(input[order[lo + (hi - lo) / 2u64].to_u64()], axis)
+        let c = component(input[order[hi].to_u64()], axis)
+        let pivot = std.f64.max(std.f64.min(a, b), std.f64.min(std.f64.max(a, b), c))
+        let i = lo
+        let j = hi
+        let p = lo
+        // three-way partition, so that many equal coordinates do not degrade it
+        while p <= j {
+            let v = component(input[order[p].to_u64()], axis)
+            if v < pivot {
+                swap(mut order, i, p)
+                i += 1u64
+                p += 1u64
+            } else if v > pivot {
+                swap(mut order, p, j)
+                if j == 0u64 { break }
+                j -= 1u64
+            } else {
+                p += 1u64
+            }
+        }
+        if mid < i { hi = i - 1u64 } else if mid > j { lo = j + 1u64 } else { return }
+    }
+}
+
+priv fn swap(mut v: [u32], a: u64, b: u64) {
+    let t = v[a]
+    v[a] = v[b]
+    v[b] = t
+}
+
+/// The `k` points nearest to `query`, closest first. `out` is cleared and reused, which spares an
+/// allocation per query in loops.
+pub fn KdTree.knn_into(t: KdTree, query: math.DVec3, k: u64, mut out: Vec<Neighbor>) {
+    t.hybrid_into(query, 1.0e300, k, mut out)
+}
+
+/// The `k` points nearest to `query`, closest first.
+pub fn KdTree.knn(t: KdTree, query: math.DVec3, k: u64) -> Vec<Neighbor> {
+    let out: Vec<Neighbor> = Vec.with_capacity<Neighbor>(std.num.min(k, t.len()))
+    t.knn_into(query, k, mut out)
+    out
+}
+
+/// At most `max_nn` points within `radius` of `query`, closest first.
+pub fn KdTree.hybrid_into(t: KdTree, query: math.DVec3, radius: f64, max_nn: u64, mut out: Vec<Neighbor>) {
+    out.clear()
+    if t.nodes.len() == 0u64 || max_nn == 0u64 { return }
+    let limit = if radius >= 1.0e150 { 1.0e300 } else { radius * radius }
+    t.visit(0u64, query, max_nn, limit, mut out)
+}
+
+pub fn KdTree.hybrid(t: KdTree, query: math.DVec3, radius: f64, max_nn: u64) -> Vec<Neighbor> {
+    let out: Vec<Neighbor> = []
+    t.hybrid_into(query, radius, max_nn, mut out)
+    out
+}
+
+// `out` stays sorted by distance and never longer than `k`; `limit` is the radius squared.
+priv fn KdTree.visit(t: KdTree, at: u64, q: math.DVec3, k: u64, limit: f64, mut out: Vec<Neighbor>) {
+    let node = t.nodes[at]
+    if node.axis == 3u8 {
+        for i in node.start.to_u64()..node.end.to_u64() {
+            let d = t.points[i].distance_sq(q)
+            if d > limit { continue }
+            let n = out.len()
+            if n == k {
+                if d >= out[n - 1u64].distance_sq { continue }
+                let _ = out.pop() ?? Neighbor { index: 0u32, distance_sq: 0.0 }
+            }
+            out.push(Neighbor { index: t.index[i], distance_sq: d })
+            let j = out.len() - 1u64
+            while j > 0u64 && out[j - 1u64].distance_sq > d {
+                out[j] = out[j - 1u64]
+                j -= 1u64
+            }
+            out[j] = Neighbor { index: t.index[i], distance_sq: d }
+        }
+        return
+    }
+    let delta = component(q, node.axis) - node.split
+    let near = if delta < 0.0 { at + 1u64 } else { node.start.to_u64() }
+    let far = if delta < 0.0 { node.start.to_u64() } else { at + 1u64 }
+    t.visit(near, q, k, limit, mut out)
+    let worst = if out.len() == k { out[k - 1u64].distance_sq } else { limit }
+    if delta * delta <= worst { t.visit(far, q, k, limit, mut out) }
+}
+
+/// Every point within `radius` of `query`, closest first.
+pub fn KdTree.radius(t: KdTree, query: math.DVec3, radius: f64) -> Vec<Neighbor> {
+    let out: Vec<Neighbor> = []
+    t.radius_into(query, radius, mut out)
+    out.sort_by({ (a: Neighbor, b: Neighbor) -> std.Ordering => order_of(a, b) })
+    out
+}
+
+/// Like `radius`, but unsorted and into a reused buffer.
+pub fn KdTree.radius_into(t: KdTree, query: math.DVec3, radius: f64, mut out: Vec<Neighbor>) {
+    out.clear()
+    if t.nodes.len() == 0u64 { return }
+    t.collect(0u64, query, radius * radius, mut out)
+}
+
+priv fn KdTree.collect(t: KdTree, at: u64, q: math.DVec3, limit: f64, mut out: Vec<Neighbor>) {
+    let node = t.nodes[at]
+    if node.axis == 3u8 {
+        for i in node.start.to_u64()..node.end.to_u64() {
+            let d = t.points[i].distance_sq(q)
+            if d <= limit { out.push(Neighbor { index: t.index[i], distance_sq: d }) }
+        }
+        return
+    }
+    let delta = component(q, node.axis) - node.split
+    let near = if delta < 0.0 { at + 1u64 } else { node.start.to_u64() }
+    let far = if delta < 0.0 { node.start.to_u64() } else { at + 1u64 }
+    t.collect(near, q, limit, mut out)
+    if delta * delta <= limit { t.collect(far, q, limit, mut out) }
+}
+
+// by distance, then by index, so that results do not depend on the order of the tree
+priv fn order_of(a: Neighbor, b: Neighbor) -> std.Ordering {
+    if a.distance_sq < b.distance_sq { return .Less }
+    if a.distance_sq > b.distance_sq { return .Greater }
+    a.index.cmp(b.index)
+}
+
+/// The input index of the `k`-th point in the tree's own, spatially coherent order. Visiting the
+/// points this way makes many searches in a row much faster.
+pub fn KdTree.order_at(t: KdTree, k: u64) -> u64 { t.index[k].to_u64() }

@@ -1,0 +1,28 @@
+namespace redfacet
+
+priv fn random_points(n: u64, seed: u64) -> Vec<math.DVec3> {
+    let rng = Rng.new(seed)
+    let out: Vec<math.DVec3> = []
+    for _ in 0u64..n {
+        let x = rng.unit()
+        let y = rng.unit()
+        let z = rng.unit()
+        out.push(vec3(x, y, z))
+    }
+    out
+}
+
+/// Points spread evenly over a unit sphere.
+priv fn sphere_points(n: u64) -> Vec<math.DVec3> {
+    let out: Vec<math.DVec3> = []
+    let golden = 2.399963229728653
+    for i in 0u64..n {
+        let z = 1.0 - 2.0 * (i.to_f64() + 0.5) / n.to_f64()
+        let r = (1.0 - z * z).sqrt()
+        let a = golden * i.to_f64()
+        out.push(vec3(r * a.cos(), r * a.sin(), z))
+    }
+    out
+}
+
+priv fn close(a: math.DVec3, b: math.DVec3, tolerance: f64) -> bool { a.distance(b) <= tolerance }

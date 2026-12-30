@@ -1,0 +1,130 @@
+namespace examples
+
+// Procedural models, so that the examples need no downloads.
+
+/// A brilliant-cut gem: a flat table, a crown of facets, a girdle and a pointed pavilion.
+pub fn gem() -> redfacet.TriangleMesh {
+    let m = redfacet.TriangleMesh {}
+    let sides = 8u64
+    // rings from top to bottom: (radius, height, turn in half steps)
+    let rings: [(f64, f64, f64); 4] = [(0.55, 0.36, 0.0), (0.82, 0.22, 1.0), (1.0, 0.04, 0.0), (0.93, -0.06, 1.0)]
+    for ring in rings {
+        for j in 0u64..sides {
+            let a = std.f64.PI * (2.0 * j.to_f64() + ring.2) / sides.to_f64()
+            m.vertices.push(redfacet.vec3(ring.0 * std.f64.cos(a), ring.1, ring.0 * std.f64.sin(a)))
+        }
+    }
+    let top = m.vertices.len().to_u32()
+    m.vertices.push(redfacet.vec3(0.0, 0.36, 0.0))
+    let tip = top + 1u32
+    m.vertices.push(redfacet.vec3(0.0, -0.78, 0.0))
+    for j in 0u64..sides {
+        let k = (j + 1u64) % sides
+        m.triangles.push([top, k.to_u32(), j.to_u32()])
+    }
+    for level in 0u64..3u64 {
+        let upper = level * sides
+        let lower = upper + sides
+        let shifted = level == 1u64 // ring 2 is not turned, ring 1 is
+        for j in 0u64..sides {
+            let k = (j + 1u64) % sides
+            let u = (upper + j).to_u32()
+            let v = (upper + k).to_u32()
+            let w = (lower + j).to_u32()
+            let x = (lower + k).to_u32()
+            if shifted {
+                m.triangles.push([u, x, w])
+                m.triangles.push([u, v, x])
+            } else {
+                m.triangles.push([u, v, w])
+                m.triangles.push([v, x, w])
+            }
+        }
+    }
+    let last = 3u64 * sides
+    for j in 0u64..sides {
+        let k = (j + 1u64) % sides
+        m.triangles.push([(last + j).to_u32(), (last + k).to_u32(), tip])
+    }
+    let _ = m.orient_triangles()
+    m
+}
+
+/// A tube tied into a (p, q) torus knot.
+pub fn torus_knot(p: u64, q: u64, tube: f64, along: u64, around: u64) -> redfacet.TriangleMesh {
+    let m = redfacet.TriangleMesh {}
+    for i in 0u64..along {
+        let t = 2.0 * std.f64.PI * i.to_f64() / along.to_f64()
+        let here = knot_point(p, q, t)
+        let forward = knot_point(p, q, t + 0.001).sub(here).normalize_or_zero()
+        // any stable direction across the curve: away from the knot's centre
+        let out = here.sub(forward.scale(here.dot(forward))).normalize_or_zero()
+        let side = forward.cross(out)
+        for j in 0u64..around {
+            let a = 2.0 * std.f64.PI * j.to_f64() / around.to_f64()
+            m.vertices.push(here.add(out.scale(tube * std.f64.cos(a))).add(side.scale(tube * std.f64.sin(a))))
+        }
+    }
+    for i in 0u64..along {
+        let next = (i + 1u64) % along
+        for j in 0u64..around {
+            let k = (j + 1u64) % around
+            let a = (i * around + j).to_u32()
+            let b = (next * around + j).to_u32()
+            let c = (next * around + k).to_u32()
+            let d = (i * around + k).to_u32()
+            m.triangles.push([a, c, b])
+            m.triangles.push([a, d, c])
+        }
+    }
+    let _ = m.orient_triangles()
+    m
+}
+
+priv fn knot_point(p: u64, q: u64, t: f64) -> math.DVec3 {
+    let pt = p.to_f64() * t
+    let qt = q.to_f64() * t
+    let r = 2.0 + std.f64.cos(qt)
+    redfacet.vec3(r * std.f64.cos(pt), r * std.f64.sin(pt), -std.f64.sin(qt)).scale(0.4)
+}
+
+/// A simulated scan of a table with a ball, a box and a cylinder on it, with noise and stray points.
+pub fn tabletop_scan(seed: u64) -> redfacet.PointCloud fails { redfacet.Error } {
+    let floor = redfacet.TriangleMesh.box(4.0, 0.02, 3.0)
+    floor.translate(redfacet.vec3(-2.0, -0.02, -1.5))
+    let top = redfacet.TriangleMesh { vertices: floor.vertices.clone(), triangles: [[4u32, 7u32, 5u32], [4u32, 6u32, 7u32]] }
+    let ball = redfacet.TriangleMesh.sphere(0.45, 30u64)
+    ball.translate(redfacet.vec3(-0.9, 0.55, 0.1))
+    let block = redfacet.TriangleMesh.box(0.7, 0.6, 0.7)
+    block.translate(redfacet.vec3(0.05, 0.08, -0.7))
+    let can = redfacet.TriangleMesh.cylinder(0.3, 0.9, 40u64, 4u64)
+    can.rotate(math.DMat3.from_rotation_x(std.f64.PI / 2.0), redfacet.vec3(0.0, 0.0, 0.0))
+    can.translate(redfacet.vec3(1.3, 0.55, 0.35))
+    let cloud = top.sample_points_uniformly(24000u64, seed)?
+    cloud.merge(ball.sample_points_uniformly(11000u64, seed + 1u64)?)
+    cloud.merge(block.sample_points_uniformly(11000u64, seed + 2u64)?)
+    cloud.merge(can.sample_points_uniformly(9000u64, seed + 3u64)?)
+    let rng = redfacet.Rng.new(seed + 4u64)
+    for p in mut cloud.points {
+        let dx = rng.unit() - 0.5
+        let dy = rng.unit() - 0.5
+        let dz = rng.unit() - 0.5
+        p = p.add(redfacet.vec3(dx, dy, dz).scale(0.012))
+    }
+    for _ in 0u64..500u64 {
+        let x = rng.unit() * 4.0 - 2.0
+        let y = rng.unit() * 1.6
+        let z = rng.unit() * 3.0 - 1.5
+        cloud.points.push(redfacet.vec3(x, y, z))
+    }
+    cloud
+}
+
+/// Distinct colours for labelled groups.
+pub fn label_color(label: u64) -> math.DVec3 {
+    let colors: [math.DVec3; 6] = [
+        redfacet.vec3(0.95, 0.26, 0.36), redfacet.vec3(0.24, 0.78, 0.55), redfacet.vec3(0.30, 0.62, 0.98),
+        redfacet.vec3(0.98, 0.73, 0.22), redfacet.vec3(0.72, 0.47, 0.95), redfacet.vec3(0.20, 0.82, 0.86),
+    ]
+    colors[label % 6u64]
+}

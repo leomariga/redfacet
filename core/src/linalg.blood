@@ -1,0 +1,143 @@
+namespace redfacet
+
+/// A symmetric 3x3 matrix: covariances.
+@derive(Copy)
+pub struct Sym3 {
+    pub xx: f64
+    pub xy: f64
+    pub xz: f64
+    pub yy: f64
+    pub yz: f64
+    pub zz: f64
+}
+
+pub fn Sym3.zero() -> Sym3 { Sym3 { xx: 0.0, xy: 0.0, xz: 0.0, yy: 0.0, yz: 0.0, zz: 0.0 } }
+
+/// Eigenvalues in ascending order with their unit eigenvectors.
+@derive(Copy)
+pub struct Eigen3 {
+    pub values: math.DVec3
+    pub v0: math.DVec3
+    pub v1: math.DVec3
+    pub v2: math.DVec3
+}
+
+// Jacobi rotations: slower than the closed form, but accurate also when eigenvalues coincide,
+// which is the normal case for flat or thin neighbourhoods.
+pub fn Sym3.eigen(s: Sym3) -> Eigen3 {
+    let a: [f64; 9] = [s.xx, s.xy, s.xz, s.xy, s.yy, s.yz, s.xz, s.yz, s.zz]
+    let v: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let size = a[0].abs() + a[4].abs() + a[8].abs() + a[1].abs() + a[2].abs() + a[5].abs()
+    for _sweep in 0u64..24u64 {
+        if a[1].abs() + a[2].abs() + a[5].abs() <= size * 1.0e-15 { break }
+        rotate(mut a, mut v, 0u64, 1u64)
+        rotate(mut a, mut v, 0u64, 2u64)
+        rotate(mut a, mut v, 1u64, 2u64)
+    }
+    let order: [u64; 3] = [0u64, 1u64, 2u64]
+    if a[order[0] * 4u64] > a[order[1] * 4u64] { exchange(mut order, 0u64, 1u64) }
+    if a[order[1] * 4u64] > a[order[2] * 4u64] { exchange(mut order, 1u64, 2u64) }
+    if a[order[0] * 4u64] > a[order[1] * 4u64] { exchange(mut order, 0u64, 1u64) }
+    let i = order[0]
+    let j = order[1]
+    let k = order[2]
+    Eigen3 {
+        values: vec3(a[i * 4u64], a[j * 4u64], a[k * 4u64]),
+        v0: vec3(v[i], v[3u64 + i], v[6u64 + i]),
+        v1: vec3(v[j], v[3u64 + j], v[6u64 + j]),
+        v2: vec3(v[k], v[3u64 + k], v[6u64 + k]),
+    }
+}
+
+priv fn exchange(mut o: [u64; 3], a: u64, b: u64) {
+    let t = o[a]
+    o[a] = o[b]
+    o[b] = t
+}
+
+priv fn rotate(mut a: [f64; 9], mut v: [f64; 9], p: u64, q: u64) {
+    let apq = a[p * 3u64 + q]
+    if apq == 0.0 { return }
+    let theta = (a[q * 4u64] - a[p * 4u64]) / (2.0 * apq)
+    let t = std.f64.copysign(1.0, theta) / (theta.abs() + (theta * theta + 1.0).sqrt())
+    let c = 1.0 / (t * t + 1.0).sqrt()
+    let s = t * c
+    for k in 0u64..3u64 {
+        let akp = a[k * 3u64 + p]
+        let akq = a[k * 3u64 + q]
+        a[k * 3u64 + p] = c * akp - s * akq
+        a[k * 3u64 + q] = s * akp + c * akq
+    }
+    for k in 0u64..3u64 {
+        let apk = a[p * 3u64 + k]
+        let aqk = a[q * 3u64 + k]
+        a[p * 3u64 + k] = c * apk - s * aqk
+        a[q * 3u64 + k] = s * apk + c * aqk
+        let vkp = v[k * 3u64 + p]
+        let vkq = v[k * 3u64 + q]
+        v[k * 3u64 + p] = c * vkp - s * vkq
+        v[k * 3u64 + q] = s * vkp + c * vkq
+    }
+}
+
+// Mean and covariance (divided by n) of some of the points.
+fn covariance_of(points: [math.DVec3], picked: [Neighbor]) -> Sym3 {
+    let n = picked.len()
+    if n == 0u64 { return Sym3.zero() }
+    // relative to the first one, so that far-away clouds do not lose precision
+    let origin = points[picked[0u64].index.to_u64()]
+    let mx = 0.0
+    let my = 0.0
+    let mz = 0.0
+    let c = Sym3.zero()
+    for nb in picked {
+        let p = points[nb.index.to_u64()].sub(origin)
+        mx += p.x
+        my += p.y
+        mz += p.z
+        c.xx += p.x * p.x
+        c.xy += p.x * p.y
+        c.xz += p.x * p.z
+        c.yy += p.y * p.y
+        c.yz += p.y * p.z
+        c.zz += p.z * p.z
+    }
+    let k = n.to_f64()
+    mx /= k
+    my /= k
+    mz /= k
+    Sym3 {
+        xx: c.xx / k - mx * mx,
+        xy: c.xy / k - mx * my,
+        xz: c.xz / k - mx * mz,
+        yy: c.yy / k - my * my,
+        yz: c.yz / k - my * mz,
+        zz: c.zz / k - mz * mz,
+    }
+}
+
+/// A small, fast, seedable generator (SplitMix64), so that sampling and RANSAC can be repeated.
+pub struct Rng {
+    priv state: u64
+}
+
+pub fn Rng.new(seed: u64) -> Rng { Rng { state: seed } }
+
+@overflow(wrap)
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9e3779b97f4a7c15u64
+    let z = r.state
+    z = (z ^ (z >> 30u32)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u32)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u32)
+}
+
+/// An integer in `0..n`.
+pub fn Rng.below(mut r: Rng, n: u64) -> u64
+    requires n > 0u64
+{
+    r.next_u64() % n
+}
+
+/// A number in `0.0..1.0`.
+pub fn Rng.unit(mut r: Rng) -> f64 { (r.next_u64() >> 11u32).to_f64() / 9007199254740992.0 }

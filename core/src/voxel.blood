@@ -1,0 +1,83 @@
+namespace redfacet
+
+/// A cell of a `VoxelGrid`, in grid steps from its origin.
+@derive(Copy, Eq, Hash)
+pub struct Voxel {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+/// Space cut into cubes; only the occupied ones are stored.
+pub struct VoxelGrid {
+    pub origin: math.DVec3
+    pub voxel_size: f64
+    pub voxels: Vec<Voxel> = []
+    /// Empty, or one colour per voxel.
+    pub colors: Vec<math.DVec3> = []
+    priv index: Map<Voxel, u32>
+}
+
+pub fn VoxelGrid.from_point_cloud(c: PointCloud, voxel_size: f64) -> VoxelGrid fails { Error } {
+    if !(voxel_size > 0.0) { fail .InvalidArgument { message: "voxel_size must be positive" } }
+    let box = c.bounds()
+    if box.max_extent() / voxel_size > 1.0e9 { fail .InvalidArgument { message: "voxel_size is too small for this cloud" } }
+    let half = voxel_size * 0.5
+    let g = VoxelGrid { origin: box.min.sub(vec3(half, half, half)), voxel_size, index: Map.new<Voxel, u32>() }
+    let counts: Vec<u32> = []
+    let colored = c.has_colors()
+    for i in 0u64..c.len() {
+        let v = g.voxel_of(c.points[i])
+        let at = if g.index.lookup(v) is .Some(found) {
+            found.to_u64()
+        } else {
+            let next = g.voxels.len()
+            g.index.insert(v, next.to_u32())
+            g.voxels.push(v)
+            if colored { g.colors.push(vec3(0.0, 0.0, 0.0)) }
+            counts.push(0u32)
+            next
+        }
+        counts[at] += 1u32
+        if colored { g.colors[at] = g.colors[at].add(c.colors[i]) }
+    }
+    if colored {
+        for i in 0u64..counts.len() { g.colors[i] = g.colors[i].scale(1.0 / counts[i].to_f64()) }
+    }
+    g
+}
+
+pub fn VoxelGrid.len(g: VoxelGrid) -> u64 { g.voxels.len() }
+
+/// The cell that contains a point, occupied or not.
+pub fn VoxelGrid.voxel_of(g: VoxelGrid, p: math.DVec3) -> Voxel {
+    Voxel {
+        x: ((p.x - g.origin.x) / g.voxel_size).floor().to_i32(),
+        y: ((p.y - g.origin.y) / g.voxel_size).floor().to_i32(),
+        z: ((p.z - g.origin.z) / g.voxel_size).floor().to_i32(),
+    }
+}
+
+/// Whether the cell around the point is occupied.
+pub fn VoxelGrid.contains(g: VoxelGrid, p: math.DVec3) -> bool { g.index.lookup(g.voxel_of(p)).is_some() }
+
+pub fn VoxelGrid.voxel_center(g: VoxelGrid, v: Voxel) -> math.DVec3 {
+    g.origin.add(vec3(v.x.to_f64() + 0.5, v.y.to_f64() + 0.5, v.z.to_f64() + 0.5).scale(g.voxel_size))
+}
+
+/// The occupied cubes as one mesh, for display.
+pub fn VoxelGrid.to_triangle_mesh(g: VoxelGrid) -> TriangleMesh {
+    let out = TriangleMesh {}
+    let cube = TriangleMesh.box(g.voxel_size, g.voxel_size, g.voxel_size)
+    let half = vec3(0.5, 0.5, 0.5).scale(g.voxel_size)
+    for i in 0u64..g.voxels.len() {
+        let corner = g.voxel_center(g.voxels[i]).sub(half)
+        let base = out.vertices.len().to_u32()
+        for p in cube.vertices { out.vertices.push(p.add(corner)) }
+        for t in cube.triangles { out.triangles.push([t[0] + base, t[1] + base, t[2] + base]) }
+        if g.colors.len() == g.voxels.len() {
+            for _ in 0u64..8u64 { out.vertex_colors.push(g.colors[i]) }
+        }
+    }
+    out
+}

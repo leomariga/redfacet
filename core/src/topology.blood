@@ -1,0 +1,298 @@
+namespace redfacet
+
+/// Unit normals per triangle.
+pub fn TriangleMesh.compute_triangle_normals(mut m: TriangleMesh) {
+    let out: Vec<math.DVec3> = Vec.with_capacity<math.DVec3>(m.triangles.len())
+    for t in m.triangles {
+        out.push(face_normal(m.vertices[t[0].to_u64()], m.vertices[t[1].to_u64()], m.vertices[t[2].to_u64()]))
+    }
+    m.triangle_normals = out
+}
+
+/// Unit normals per vertex: the average of the triangles around it, weighted by their areas. Also
+/// fills the triangle normals. The viewer needs them to light a surface.
+pub fn TriangleMesh.compute_vertex_normals(mut m: TriangleMesh) {
+    let faces: Vec<math.DVec3> = Vec.filled(m.triangles.len(), vec3(0.0, 0.0, 0.0))
+    let out: Vec<math.DVec3> = Vec.filled(m.vertices.len(), vec3(0.0, 0.0, 0.0))
+    let f = 0u64
+    for face in mut faces {
+        let t = m.triangles[f]
+        let i = t[0].to_u64()
+        let j = t[1].to_u64()
+        let k = t[2].to_u64()
+        let a = m.vertices[i]
+        // its length is twice the area of the triangle, which is the weight of its normal
+        let weighted = m.vertices[j].sub(a).cross(m.vertices[k].sub(a))
+        face = unit_or(weighted, vec3(0.0, 0.0, 0.0))
+        out[i] = out[i].add(weighted)
+        out[j] = out[j].add(weighted)
+        out[k] = out[k].add(weighted)
+        f += 1u64
+    }
+    for n in mut out { n = unit_or(n, vec3(0.0, 0.0, 1.0)) }
+    m.triangle_normals = faces
+    m.vertex_normals = out
+}
+
+// `v` with length one, or `fallback` when it has no direction.
+@inline(always)
+priv fn unit_or(v: math.DVec3, fallback: math.DVec3) -> math.DVec3 {
+    let square = v.x * v.x + v.y * v.y + v.z * v.z
+    if !(square > 0.0) { return fallback }
+    let k = 1.0 / square.sqrt()
+    math.DVec3 { x: v.x * k, y: v.y * k, z: v.z * k }
+}
+
+pub fn TriangleMesh.surface_area(m: TriangleMesh) -> f64 {
+    let sum = 0.0
+    for i in 0u64..m.triangles.len() { sum += m.triangle_area(i) }
+    sum
+}
+
+pub fn TriangleMesh.triangle_area(m: TriangleMesh, i: u64) -> f64 {
+    let t = m.triangles[i]
+    let a = m.vertices[t[0].to_u64()]
+    m.vertices[t[1].to_u64()].sub(a).cross(m.vertices[t[2].to_u64()].sub(a)).length() * 0.5
+}
+
+/// The enclosed volume. Fails unless the surface is closed and consistently oriented.
+pub fn TriangleMesh.volume(m: TriangleMesh) -> f64 fails { Error } {
+    if !m.is_edge_manifold(false) || !m.is_orientable() {
+        fail .InvalidArgument { message: "only a closed, orientable mesh has a volume" }
+    }
+    let oriented = TriangleMesh { vertices: m.vertices.clone(), triangles: m.triangles.clone() }
+    let _done = oriented.orient_triangles()
+    let origin = m.center()
+    let sum = 0.0
+    for t in oriented.triangles {
+        let a = oriented.vertices[t[0].to_u64()].sub(origin)
+        let b = oriented.vertices[t[1].to_u64()].sub(origin)
+        let c = oriented.vertices[t[2].to_u64()].sub(origin)
+        sum += a.dot(b.cross(c))
+    }
+    (sum / 6.0).abs()
+}
+
+// How many triangles use each edge.
+fn edge_uses(m: TriangleMesh) -> Map<u64, u32> {
+    let uses: Map<u64, u32> = Map.with_capacity<u64, u32>(m.triangles.len() * 2u64)
+    for t in m.triangles {
+        for k in 0u64..3u64 {
+            let key = edge_key(t[k], t[(k + 1u64) % 3u64])
+            let n = uses.lookup(key) ?? 0u32
+            uses.insert(key, n + 1u32)
+        }
+    }
+    uses
+}
+
+/// Edges used by more than two triangles, and with `allow_boundary` false also those used by one.
+pub fn TriangleMesh.non_manifold_edges(m: TriangleMesh, allow_boundary: bool) -> Vec<[u32; 2]> {
+    let uses = edge_uses(m)
+    let out: Vec<[u32; 2]> = []
+    for pair in uses.entries() {
+        if pair.1 > 2u32 || (!allow_boundary && pair.1 == 1u32) {
+            out.push([(pair.0 >> 32u32).to_u32(), (pair.0 & 0xffffffffu64).to_u32()])
+        }
+    }
+    out
+}
+
+pub fn TriangleMesh.is_edge_manifold(m: TriangleMesh, allow_boundary: bool) -> bool {
+    m.non_manifold_edges(allow_boundary).len() == 0u64
+}
+
+// The triangles that touch each vertex, as offsets into one list.
+priv struct Fans {
+    start: Vec<u32>
+    triangle: Vec<u32>
+}
+
+priv fn fans_of(m: TriangleMesh) -> Fans {
+    let n = m.vertices.len()
+    let count: Vec<u32> = Vec.filled(n + 1u64, 0u32)
+    for t in m.triangles {
+        for v in t { count[v.to_u64() + 1u64] += 1u32 }
+    }
+    for i in 1u64..n + 1u64 { count[i] += count[i - 1u64] }
+    let triangle: Vec<u32> = Vec.filled(m.triangles.len() * 3u64, 0u32)
+    let next = count.clone()
+    for f in 0u64..m.triangles.len() {
+        for v in m.triangles[f] {
+            triangle[next[v.to_u64()].to_u64()] = f.to_u32()
+            next[v.to_u64()] += 1u32
+        }
+    }
+    Fans { start: count, triangle }
+}
+
+/// Vertices whose triangles do not form one connected fan (for example, two cones meeting at a tip).
+pub fn TriangleMesh.non_manifold_vertices(m: TriangleMesh) -> Vec<u32> {
+    let fans = fans_of(m)
+    let out: Vec<u32> = []
+    let group: Vec<u32> = []
+    for v in 0u64..m.vertices.len() {
+        let from = fans.start[v].to_u64()
+        let to = fans.start[v + 1u64].to_u64()
+        let n = to - from
+        if n < 2u64 { continue }
+        group.clear()
+        for i in 0u64..n { group.push(i.to_u32()) }
+        // join the triangles of the fan that share an edge through v
+        for i in 0u64..n {
+            for j in i + 1u64..n {
+                let a = m.triangles[fans.triangle[from + i].to_u64()]
+                let b = m.triangles[fans.triangle[from + j].to_u64()]
+                if share_edge_at(a, b, v.to_u32()) {
+                    let ri = root(mut group, i)
+                    let rj = root(mut group, j)
+                    group[ri] = rj.to_u32()
+                }
+            }
+        }
+        let first = root(mut group, 0u64)
+        for i in 1u64..n {
+            if root(mut group, i) != first {
+                out.push(v.to_u32())
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn share_edge_at(a: [u32; 3], b: [u32; 3], v: u32) -> bool {
+    for x in a {
+        if x == v { continue }
+        for y in b {
+            if y == x { return true }
+        }
+    }
+    false
+}
+
+priv fn root(mut group: Vec<u32>, i: u64) -> u64 {
+    let at = i
+    while group[at].to_u64() != at {
+        group[at] = group[group[at].to_u64()]
+        at = group[at].to_u64()
+    }
+    at
+}
+
+pub fn TriangleMesh.is_vertex_manifold(m: TriangleMesh) -> bool { m.non_manifold_vertices().len() == 0u64 }
+
+/// Closed and manifold. Self-intersections are not checked.
+pub fn TriangleMesh.is_watertight(m: TriangleMesh) -> bool {
+    m.triangles.len() > 0u64 && m.is_edge_manifold(false) && m.is_vertex_manifold()
+}
+
+/// `V - E + F`: 2 for a sphere, 0 for a torus.
+pub fn TriangleMesh.euler_poincare_characteristic(m: TriangleMesh) -> i64 {
+    let used: Set<u32> = Set.new<u32>()
+    for t in m.triangles {
+        for v in t { let _new = used.insert(v) }
+    }
+    used.len().to_i64() - edge_uses(m).len().to_i64() + m.triangles.len().to_i64()
+}
+
+// Walks the triangles across shared edges. Returns a label per triangle, and flips triangles (when
+// `flip` is given room) so that neighbours agree. `false` if they cannot all agree.
+priv struct Walk {
+    labels: Vec<u32>
+    clusters: u64
+    flipped: Vec<bool>
+    consistent: bool
+}
+
+priv fn walk(m: TriangleMesh) -> Walk {
+    let n = m.triangles.len()
+    let edges: Map<u64, Vec<u32>> = Map.new<u64, Vec<u32>>()
+    for f in 0u64..n {
+        let t = m.triangles[f]
+        for k in 0u64..3u64 {
+            let key = edge_key(t[k], t[(k + 1u64) % 3u64])
+            let list = edges.lookup(key) ?? Vec.new<u32>()
+            list.push(f.to_u32())
+            edges.insert(key, list)
+        }
+    }
+    let unseen = 0xffffffffu32
+    let w = Walk { labels: Vec.filled(n, unseen), clusters: 0u64, flipped: Vec.filled(n, false), consistent: true }
+    let stack: Vec<u32> = []
+    for seed in 0u64..n {
+        if w.labels[seed] != unseen { continue }
+        w.labels[seed] = w.clusters.to_u32()
+        stack.push(seed.to_u32())
+        while stack.len() > 0u64 {
+            let f = stack[stack.len() - 1u64].to_u64()
+            stack.truncate(stack.len() - 1u64)
+            let t = m.triangles[f]
+            for k in 0u64..3u64 {
+                let a = t[k]
+                let b = t[(k + 1u64) % 3u64]
+                if edges.get_view(edge_key(a, b)) is .Some(list) {
+                    for g32 in list {
+                        let g = g32.to_u64()
+                        if g == f { continue }
+                        // neighbours agree when they run their common edge in opposite directions
+                        let same_way = runs(m.triangles[g], a, b)
+                        let need = if same_way { !w.flipped[f] } else { w.flipped[f] }
+                        if w.labels[g] == unseen {
+                            w.labels[g] = w.clusters.to_u32()
+                            w.flipped[g] = need
+                            stack.push(g32)
+                        } else if w.flipped[g] != need && a != b {
+                            w.consistent = false
+                        }
+                    }
+                }
+            }
+        }
+        w.clusters += 1u64
+    }
+    w
+}
+
+// Whether the triangle goes from `a` straight to `b`.
+priv fn runs(t: [u32; 3], a: u32, b: u32) -> bool {
+    (t[0] == a && t[1] == b) || (t[1] == a && t[2] == b) || (t[2] == a && t[0] == b)
+}
+
+pub fn TriangleMesh.is_orientable(m: TriangleMesh) -> bool { walk(m).consistent }
+
+/// Reverses triangles so that neighbours turn the same way. `false`, and no change, if impossible
+/// (a Möbius strip).
+pub fn TriangleMesh.orient_triangles(mut m: TriangleMesh) -> bool {
+    let w = walk(m)
+    if !w.consistent { return false }
+    for f in 0u64..m.triangles.len() {
+        if w.flipped[f] {
+            let t = m.triangles[f]
+            m.triangles[f] = [t[0], t[2], t[1]]
+        }
+    }
+    m.triangle_normals.clear()
+    true
+}
+
+/// Groups of triangles connected through edges.
+pub struct Clusters {
+    /// The cluster of each triangle.
+    pub labels: Vec<u32>
+    /// Triangles in each cluster.
+    pub sizes: Vec<u64>
+    pub areas: Vec<f64>
+}
+
+pub fn TriangleMesh.cluster_connected_triangles(m: TriangleMesh) -> Clusters {
+    let w = walk(m)
+    let sizes: Vec<u64> = Vec.filled(w.clusters, 0u64)
+    let areas: Vec<f64> = Vec.filled(w.clusters, 0.0)
+    for f in 0u64..m.triangles.len() {
+        let c = w.labels[f].to_u64()
+        sizes[c] += 1u64
+        areas[c] += m.triangle_area(f)
+    }
+    Clusters { labels: w.labels.clone(), sizes, areas }
+}

@@ -1,0 +1,118 @@
+namespace redfacet
+
+/// A surface made of triangles. `triangles` index into `vertices`, counter-clockwise seen from
+/// outside. The other lists are empty or match their counterpart in length.
+pub struct TriangleMesh {
+    pub vertices: Vec<math.DVec3> = []
+    pub triangles: Vec<[u32; 3]> = []
+    pub vertex_normals: Vec<math.DVec3> = []
+    pub vertex_colors: Vec<math.DVec3> = []
+    pub triangle_normals: Vec<math.DVec3> = []
+}
+
+pub fn TriangleMesh.new() -> TriangleMesh { TriangleMesh {} }
+
+pub fn TriangleMesh.from_data(move vertices: Vec<math.DVec3>, move triangles: Vec<[u32; 3]>) -> TriangleMesh {
+    TriangleMesh { vertices, triangles }
+}
+
+pub fn TriangleMesh.is_empty(m: TriangleMesh) -> bool { m.vertices.len() == 0u64 }
+
+pub fn TriangleMesh.has_vertex_normals(m: TriangleMesh) -> bool {
+    m.vertices.len() > 0u64 && m.vertex_normals.len() == m.vertices.len()
+}
+
+pub fn TriangleMesh.has_vertex_colors(m: TriangleMesh) -> bool {
+    m.vertices.len() > 0u64 && m.vertex_colors.len() == m.vertices.len()
+}
+
+pub fn TriangleMesh.has_triangle_normals(m: TriangleMesh) -> bool {
+    m.triangles.len() > 0u64 && m.triangle_normals.len() == m.triangles.len()
+}
+
+/// Fails if a triangle points past the last vertex.
+pub fn TriangleMesh.validate(m: TriangleMesh) fails { Error } {
+    let n = m.vertices.len()
+    for t in m.triangles {
+        if t[0].to_u64() >= n || t[1].to_u64() >= n || t[2].to_u64() >= n {
+            fail .InvalidArgument { message: "a triangle refers to a vertex that does not exist" }
+        }
+    }
+}
+
+pub fn TriangleMesh.paint_uniform_color(mut m: TriangleMesh, color: math.DVec3) {
+    m.vertex_colors = Vec.filled(m.vertices.len(), color)
+}
+
+pub fn TriangleMesh.paint_by_axis(mut m: TriangleMesh, axis: u8) {
+    let c = PointCloud { points: m.vertices.clone() }
+    c.paint_by_axis(axis)
+    m.vertex_colors = c.colors.clone()
+}
+
+pub fn TriangleMesh.transform(mut m: TriangleMesh, matrix: math.DMat4) {
+    for p in mut m.vertices { p = matrix.transform_point3(p) }
+    // normals follow the inverse transpose, so that non-uniform scales keep them perpendicular
+    let upper = math.DMat3.from_mat4(matrix)
+    let normal_matrix = if upper.try_inverse() is .Some(inv) { inv.transpose() } else { upper }
+    for n in mut m.vertex_normals { n = normal_matrix.mul_vec3(n).normalize_or_zero() }
+    for n in mut m.triangle_normals { n = normal_matrix.mul_vec3(n).normalize_or_zero() }
+}
+
+pub fn TriangleMesh.translate(mut m: TriangleMesh, offset: math.DVec3) {
+    for p in mut m.vertices { p = p.add(offset) }
+}
+
+pub fn TriangleMesh.scale(mut m: TriangleMesh, factor: f64, center: math.DVec3) {
+    for p in mut m.vertices { p = p.sub(center).scale(factor).add(center) }
+}
+
+pub fn TriangleMesh.rotate(mut m: TriangleMesh, rotation: math.DMat3, center: math.DVec3) {
+    for p in mut m.vertices { p = rotation.mul_vec3(p.sub(center)).add(center) }
+    for n in mut m.vertex_normals { n = rotation.mul_vec3(n) }
+    for n in mut m.triangle_normals { n = rotation.mul_vec3(n) }
+}
+
+pub fn TriangleMesh.center(m: TriangleMesh) -> math.DVec3 { mean(m.vertices.view_of()) }
+
+pub fn TriangleMesh.bounds(m: TriangleMesh) -> Aabb { Aabb.from_points(m.vertices.view_of()) }
+
+/// Appends another mesh. Per-vertex data survives only if both sides have it.
+pub fn TriangleMesh.merge(mut m: TriangleMesh, other: TriangleMesh) {
+    let empty = m.is_empty()
+    let normals = other.has_vertex_normals() && (empty || m.has_vertex_normals())
+    let colors = other.has_vertex_colors() && (empty || m.has_vertex_colors())
+    let faces = other.has_triangle_normals() && (m.triangles.len() == 0u64 || m.has_triangle_normals())
+    let base = m.vertices.len().to_u32()
+    for p in other.vertices { m.vertices.push(p) }
+    for t in other.triangles { m.triangles.push([t[0] + base, t[1] + base, t[2] + base]) }
+    if normals { for n in other.vertex_normals { m.vertex_normals.push(n) } } else { m.vertex_normals.clear() }
+    if colors { for k in other.vertex_colors { m.vertex_colors.push(k) } } else { m.vertex_colors.clear() }
+    if faces { for n in other.triangle_normals { m.triangle_normals.push(n) } } else { m.triangle_normals.clear() }
+}
+
+/// The vertices as a point cloud, with their normals and colours.
+pub fn TriangleMesh.to_point_cloud(m: TriangleMesh) -> PointCloud {
+    PointCloud { points: m.vertices.clone(), normals: m.vertex_normals.clone(), colors: m.vertex_colors.clone() }
+}
+
+/// Every edge once, as line segments.
+pub fn LineSet.from_triangle_mesh(m: TriangleMesh) -> LineSet {
+    let seen: Set<u64> = Set.new<u64>()
+    let lines: Vec<[u32; 2]> = []
+    for t in m.triangles {
+        for k in 0u64..3u64 {
+            let a = t[k]
+            let b = t[(k + 1u64) % 3u64]
+            if seen.insert(edge_key(a, b)) { lines.push([a, b]) }
+        }
+    }
+    LineSet { points: m.vertices.clone(), lines }
+}
+
+/// An edge regardless of its direction.
+pub fn edge_key(a: u32, b: u32) -> u64 {
+    let lo = std.num.min(a, b)
+    let hi = std.num.max(a, b)
+    (lo.to_u64() << 32u32) | hi.to_u64()
+}

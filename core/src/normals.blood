@@ -1,0 +1,64 @@
+namespace redfacet
+
+// Points handled by one worker at a time.
+const CHUNK: u64 = 256
+
+/// Fits a plane to the neighbourhood of every point and takes its normal. Existing normals choose
+/// the side; otherwise the sign is arbitrary (see `orient_normals_towards`). Runs on every core.
+pub fn PointCloud.estimate_normals(mut c: PointCloud, how: Search) needs { std.tasks.Tasks } {
+    let tree = KdTree.new(c.points.view_of())
+    let oriented = c.has_normals()
+    let n = c.len()
+    let found: Vec<math.DVec3> = Vec.filled(n, vec3(0.0, 0.0, 1.0))
+    // queries run in the tree's own order: neighbours in space are then neighbours in time, and
+    // the processor cache keeps them
+    std.tasks.par_for_chunks_mut(mut found.items.slice_mut(0u64, n), CHUNK, { (chunk: u64, mut part: [math.DVec3]) -> () =>
+        let near: Vec<Neighbor> = []
+        for k in 0u64..part.len() {
+            let i = tree.order_at(chunk * CHUNK + k)
+            tree.search_into(c.points[i], how, mut near)
+            if near.len() >= 3u64 {
+                part[k] = covariance_of(c.points.view_of(), near.view_of()).eigen().v0
+            }
+        }
+    })
+    let normals: Vec<math.DVec3> = Vec.filled(n, vec3(0.0, 0.0, 1.0))
+    for k in 0u64..n {
+        let i = tree.order_at(k)
+        let normal = found[k]
+        normals[i] = if oriented && normal.dot(c.normals[i]) < 0.0 { normal.neg() } else { normal }
+    }
+    c.normals = normals
+}
+
+/// The covariance of each point's neighbourhood.
+pub fn PointCloud.estimate_covariances(c: PointCloud, how: Search) -> Vec<Sym3> {
+    let tree = KdTree.new(c.points.view_of())
+    let near: Vec<Neighbor> = []
+    let out: Vec<Sym3> = Vec.with_capacity<Sym3>(c.len())
+    for p in c.points {
+        tree.search_into(p, how, mut near)
+        out.push(covariance_of(c.points.view_of(), near.view_of()))
+    }
+    out
+}
+
+pub fn PointCloud.normalize_normals(mut c: PointCloud) {
+    for n in mut c.normals { n = n.normalize_or_zero() }
+}
+
+/// Turns every normal to the side that faces `viewpoint` (a camera or scanner position).
+pub fn PointCloud.orient_normals_towards(mut c: PointCloud, viewpoint: math.DVec3) fails { Error } {
+    if !c.has_normals() { fail .InvalidArgument { message: "the cloud has no normals" } }
+    for i in 0u64..c.len() {
+        if c.normals[i].dot(viewpoint.sub(c.points[i])) < 0.0 { c.normals[i] = c.normals[i].neg() }
+    }
+}
+
+/// Turns every normal to agree with `direction`.
+pub fn PointCloud.orient_normals_to_align_with(mut c: PointCloud, direction: math.DVec3) fails { Error } {
+    if !c.has_normals() { fail .InvalidArgument { message: "the cloud has no normals" } }
+    for n in mut c.normals {
+        if n.dot(direction) < 0.0 { n = n.neg() }
+    }
+}

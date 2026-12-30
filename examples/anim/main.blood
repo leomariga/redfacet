@@ -1,0 +1,384 @@
+namespace examples.anim
+
+// Step by step animations of the best known operations, for the README. Each one writes numbered
+// frames, a caption per frame and a frame rate under build/frames/<name>; `make media` turns them
+// into GIFs. The steps shown are the ones the library takes.
+
+priv struct Film {
+    name: str
+    camera: viz.Camera
+    captions: std.bytes.Bytes
+    frames: u64
+}
+
+priv fn Film.new(name: str, move camera: viz.Camera) -> Film needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("build/frames/$name")?
+    Film { name: name.clone(), camera, captions: std.bytes.Bytes.with_capacity(4096u64), frames: 0u64 }
+}
+
+// Renders the scene and keeps it for `hold` frames.
+priv fn Film.shot(mut f: Film, geometries: [viz.Geometry], move style: viz.Style, caption: str, hold: u64) needs { viz.Gpu, std.sys.Fs } fails { viz.Error, std.sys.IoError, image.Error } {
+    let paper = style
+    paper.background_top = redfacet.vec3(1.0, 1.0, 1.0)
+    paper.background_bottom = redfacet.vec3(1.0, 1.0, 1.0)
+    let r = viz.Renderer.open(640u32, 440u32, geometries, paper)?
+    let picture = r.render(f.camera)?
+    r.close()
+    let png = image.png.encode(picture)?
+    for _ in 0u64..hold {
+        std.sys.Fs.write("build/frames/${f.name}/${1000u64 + f.frames}.png", png.clone())?
+        f.captions.push_str(caption)
+        f.captions.push_str("\n")
+        f.frames += 1u64
+    }
+}
+
+priv fn Film.finish(move f: Film, rate: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let Film { name, captions, frames, .. } = f
+    std.sys.Fs.write("build/frames/$name/captions.txt", captions.into_vec())?
+    std.sys.Fs.write("build/frames/$name/rate.txt", std.bytes.of_str("$rate\n"))?
+    std.sys.Stdio.eprintln("build/frames/$name: $frames frames")
+}
+
+priv fn view(box: redfacet.Aabb, yaw: f64, pitch: f64, zoom: f64) -> viz.Camera {
+    let camera = viz.Camera.fit(box)
+    camera.orbit(yaw, 0.0)
+    camera.orbit(0.0, pitch)
+    camera.zoom(zoom)
+    camera
+}
+
+priv fn gray() -> math.DVec3 { redfacet.vec3(0.66, 0.68, 0.75) }
+priv fn gold() -> math.DVec3 { redfacet.vec3(0.96, 0.62, 0.02) }
+priv fn green() -> math.DVec3 { redfacet.vec3(0.07, 0.65, 0.40) }
+priv fn ruby() -> math.DVec3 { redfacet.vec3(0.95, 0.26, 0.36) }
+
+// Little balls that mark chosen points.
+priv fn balls(points: [math.DVec3], radius: f64, color: math.DVec3) -> redfacet.TriangleMesh {
+    let one = redfacet.TriangleMesh.sphere(radius, 5u64)
+    one.compute_vertex_normals()
+    one.paint_uniform_color(color)
+    let all = redfacet.TriangleMesh {}
+    for p in points {
+        let ball = redfacet.TriangleMesh {}
+        ball.merge(one)
+        ball.translate(p)
+        all.merge(ball)
+    }
+    all
+}
+
+// A square grid on the plane `normal . p + d = 0`, around `near`.
+priv fn plane_grid(normal: math.DVec3, d: f64, near: math.DVec3, half: f64, color: math.DVec3) -> redfacet.LineSet {
+    let center = near.sub(normal.scale(normal.dot(near) + d))
+    let helper = if normal.x.abs() < 0.9 { redfacet.vec3(1.0, 0.0, 0.0) } else { redfacet.vec3(0.0, 0.0, 1.0) }
+    let u = normal.cross(helper).normalize_or_zero()
+    let v = normal.cross(u)
+    let set = redfacet.LineSet { points: [], lines: [], colors: [] }
+    for i in 0u64..9u64 {
+        let t = (i.to_f64() / 4.0 - 1.0) * half
+        for pair in [(u, v), (v, u)] {
+            let at = center.add(pair.0.scale(t))
+            let base = set.points.len().to_u32()
+            set.points.push(at.sub(pair.1.scale(half)))
+            set.points.push(at.add(pair.1.scale(half)))
+            set.lines.push([base, base + 1u32])
+            set.colors.push(color)
+        }
+    }
+    set
+}
+
+// RANSAC: three random points make a plane; the plane with the most points wins. The same random
+// numbers as `segment_plane` with seed 7.
+priv fn ransac() needs { viz.Gpu, std.sys.Fs, std.sys.Stdio } fails { viz.Error, std.sys.IoError, image.Error, redfacet.Error } {
+    let scan = examples.tabletop_scan(1u64)?.voxel_down_sample(0.035)?
+    let n = scan.len()
+    let box = redfacet.Aabb { min: redfacet.vec3(-2.0, -0.1, -1.5), max: redfacet.vec3(2.0, 1.2, 1.5) }
+    let middle = redfacet.vec3(0.0, 0.2, 0.0)
+    let film = Film.new("ransac", view(box, 0.5, 0.42, 1.6))?
+    let rng = redfacet.Rng.new(7u64)
+    let best = 0u64
+    let best_normal = redfacet.vec3(0.0, 1.0, 0.0)
+    let best_d = 0.0
+    let trials = 30u64
+    for trial in 1u64..trials + 1u64 {
+        let i = rng.below(n)
+        let j = rng.below(n)
+        let k = rng.below(n)
+        let normal = redfacet.face_normal(scan.points[i], scan.points[j], scan.points[k])
+        if normal.length_sq() == 0.0 { continue }
+        let d = -normal.dot(scan.points[i])
+        let shown = scan.clone()
+        shown.paint_uniform_color(gray())
+        let count = 0u64
+        for q in 0u64..n {
+            if (normal.dot(shown.points[q]) + d).abs() <= 0.02 {
+                shown.colors[q] = gold()
+                count += 1u64
+            }
+        }
+        let better = count > best
+        if better {
+            best = count
+            best_normal = normal
+            best_d = d
+        }
+        let corners: [math.DVec3; 3] = [scan.points[i], scan.points[j], scan.points[k]]
+        let note = if better { "new best!" } else { "best so far: $best" }
+        film.shot([
+            .Cloud(shown),
+            .Mesh(balls(corners, 0.05, ruby())),
+            .Lines(plane_grid(normal, d, middle, 1.6, gold())),
+            .Lines(plane_grid(best_normal, best_d, middle, 1.6, green())),
+        ], viz.Style {}, "trial $trial of $trials   this plane: $count points   $note", if better { 6u64 } else { 2u64 })?
+    }
+    let plane = scan.segment_plane(0.02, trials, 1.0, 7u64)?
+    let done = scan.clone()
+    done.paint_uniform_color(gray())
+    for q in plane.inliers { done.colors[q.to_u64()] = green() }
+    let total = plane.inliers.len()
+    film.shot([.Cloud(done)], viz.Style {}, "winner, refitted to all its points: $total", 16u64)?
+    film.finish(8u64)?
+}
+
+// DBSCAN: a cluster starts at a dense point and spreads to everything within reach, the same walk
+// as `cluster_dbscan`.
+priv fn dbscan() needs { viz.Gpu, std.sys.Fs, std.sys.Stdio } fails { viz.Error, std.sys.IoError, image.Error, redfacet.Error } {
+    let scan = examples.tabletop_scan(1u64)?.voxel_down_sample(0.035)?
+    let plane = scan.segment_plane(0.02, 1000u64, 0.999, 1u64)?
+    let objects = scan.select_by_index(plane.inliers.view_of(), true)
+    let n = objects.len()
+    let box = redfacet.Aabb { min: redfacet.vec3(-1.5, 0.0, -1.0), max: redfacet.vec3(1.7, 1.2, 0.8) }
+    let film = Film.new("dbscan", view(box, 0.4, 0.42, 1.0))?
+    let tree = redfacet.KdTree.new(objects.points.view_of())
+    let colors: Vec<math.DVec3> = Vec.filled(n, gray())
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let near: Vec<redfacet.Neighbor> = []
+    let queue: Vec<u32> = []
+    let clusters = 0u64
+    let done = 0u64
+    let since = 0u64
+    for start in 0u64..n {
+        if seen[start] { continue }
+        tree.radius_into(objects.points[start], 0.12, mut near)
+        if near.len() < 12u64 { continue }
+        let color = examples.label_color(clusters)
+        clusters += 1u64
+        queue.clear()
+        queue.push(start.to_u32())
+        seen[start] = true
+        let head = 0u64
+        while head < queue.len() {
+            let q = queue[head].to_u64()
+            head += 1u64
+            colors[q] = color
+            done += 1u64
+            since += 1u64
+            tree.radius_into(objects.points[q], 0.12, mut near)
+            if near.len() >= 12u64 {
+                for nb in near {
+                    let at = nb.index.to_u64()
+                    if !seen[at] {
+                        seen[at] = true
+                        queue.push(nb.index)
+                    }
+                }
+            }
+            if since == n / 60u64 {
+                since = 0u64
+                let shown = objects.clone()
+                shown.colors = colors.clone()
+                film.shot([.Cloud(shown)], viz.Style { point_size: 4.0 }, "growing cluster $clusters   $done of $n points", 1u64)?
+            }
+        }
+    }
+    let shown = objects.clone()
+    shown.colors = colors.clone()
+    film.shot([.Cloud(shown)], viz.Style { point_size: 4.0 }, "$clusters clusters found", 18u64)?
+    film.finish(14u64)?
+}
+
+priv fn knot(along: u64, around: u64) -> redfacet.TriangleMesh {
+    let m = examples.torus_knot(2u64, 3u64, 0.19, along, around)
+    m.compute_vertex_normals()
+    m
+}
+
+// ICP: one iteration per frame.
+priv fn icp() needs { viz.Gpu, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { viz.Error, std.sys.IoError, image.Error, redfacet.Error } {
+    let shape = knot(300u64, 40u64)
+    let target = shape.sample_points_uniformly(7000u64, 11u64)?
+    target.estimate_normals(.Knn { k: 20u64 })
+    target.paint_uniform_color(redfacet.vec3(0.45, 0.50, 0.66))
+    let source = shape.sample_points_uniformly(7000u64, 12u64)?
+    source.paint_uniform_color(ruby())
+    let turn = math.DMat3.from_axis_angle(redfacet.vec3(0.2, 0.5, 1.0).normalize_or_zero(), 0.45)
+    source.transform(math.DMat4.from_mat3_translation(turn, redfacet.vec3(0.25, -0.2, 0.15)))
+    let film = Film.new("icp", view(target.bounds(), 0.0, 0.45, 0.6))?
+    let pose = math.DMat4.from_translation(redfacet.vec3(0.0, 0.0, 0.0))
+    for step in 0u64..41u64 {
+        let now = redfacet.evaluate_registration(source, target, 0.6, pose)?
+        let moved = source.clone()
+        moved.transform(pose)
+        let mils = (now.inlier_rmse * 10000.0 + 0.5).floor() / 10000.0
+        film.shot([.Cloud(target.clone()), .Cloud(moved)], viz.Style {}, "iteration $step   error: $mils", if step == 0u64 { 10u64 } else if step == 40u64 { 18u64 } else { 1u64 })?
+        let found = redfacet.registration_icp(source, target, 0.6, pose, .PointToPoint, redfacet.IcpCriteria { max_iteration: 1u64 })?
+        pose = found.transformation.clone()
+    }
+    film.finish(10u64)?
+}
+
+// Farthest point sampling: each new point is the one farthest from all those already chosen.
+priv fn farthest() needs { viz.Gpu, std.sys.Fs, std.sys.Stdio } fails { viz.Error, std.sys.IoError, image.Error, redfacet.Error } {
+    let cloud = knot(300u64, 40u64).sample_points_uniformly(12000u64, 3u64)?
+    cloud.normals.clear()
+    cloud.paint_uniform_color(gray())
+    let chosen = cloud.farthest_point_down_sample(420u64, 0u64)?
+    let film = Film.new("farthest", view(cloud.bounds(), 0.0, 0.45, 0.6))?
+    let count = 1u64
+    while true {
+        let points: Vec<math.DVec3> = []
+        for i in 0u64..count - 1u64 { points.push(chosen.points[i]) }
+        let newest: [math.DVec3; 1] = [chosen.points[count - 1u64]]
+        film.shot([.Cloud(cloud.clone()), .Mesh(balls(points.view_of(), 0.028, ruby())), .Mesh(balls(newest, 0.065, gold()))],
+            viz.Style {}, "points chosen: $count of 12000", if count < 8u64 { 5u64 } else if count == 420u64 { 18u64 } else { 1u64 })?
+        if count == 420u64 { break }
+        count = std.num.min(count + 1u64 + count / 12u64, 420u64)
+    }
+    film.finish(10u64)?
+}
+
+// Quadric decimation down to a few hundred triangles.
+priv fn decimation() needs { viz.Gpu, std.sys.Fs, std.sys.Stdio } fails { viz.Error, std.sys.IoError, image.Error, redfacet.Error } {
+    let full = examples.torus_knot(2u64, 3u64, 0.19, 160u64, 20u64)
+    let film = Film.new("decimation", view(full.bounds(), 0.0, 0.45, 0.6))?
+    let target = 6400u64
+    let step = 0u64
+    while target >= 240u64 {
+        let m = full.simplify_quadric_decimation(target)?
+        let count = m.triangles.len()
+        let last = target * 85u64 / 100u64 < 240u64
+        film.shot([.Mesh(m)], viz.Style { show_edges: true, flat_shading: true }, "$count triangles", if step == 0u64 { 8u64 } else if last { 18u64 } else { 1u64 })?
+        target = target * 85u64 / 100u64
+        step += 1u64
+    }
+    film.finish(8u64)?
+}
+
+// Taubin smoothing of a noisy surface, one iteration per frame.
+priv fn smoothing() needs { viz.Gpu, std.sys.Fs, std.sys.Stdio } fails { viz.Error, std.sys.IoError, image.Error } {
+    let m = knot(220u64, 30u64)
+    let rng = redfacet.Rng.new(5u64)
+    let i = 0u64
+    let normals = m.vertex_normals.clone()
+    for p in mut m.vertices {
+        p = p.add(normals[i].scale((rng.unit() - 0.5) * 0.09))
+        i += 1u64
+    }
+    m.vertex_normals.clear()
+    let film = Film.new("smoothing", view(m.bounds(), 0.0, 0.45, 0.6))?
+    for step in 0u64..31u64 {
+        let shown = redfacet.TriangleMesh {}
+        shown.merge(m)
+        film.shot([.Mesh(shown)], viz.Style { flat_shading: true }, "Taubin smoothing   iteration $step", if step == 0u64 { 10u64 } else if step == 30u64 { 18u64 } else { 1u64 })?
+        m.filter_smooth_taubin(1u64, 0.5, -0.53)
+    }
+    film.finish(10u64)?
+}
+
+// Voxel downsampling: space is cut into cubes, and each occupied cube keeps one averaged point.
+priv fn voxels() needs { viz.Gpu, std.sys.Fs, std.sys.Stdio } fails { viz.Error, std.sys.IoError, image.Error, redfacet.Error } {
+    let cloud = knot(300u64, 40u64).sample_points_uniformly(30000u64, 4u64)?
+    cloud.normals.clear()
+    cloud.paint_by_axis(0u8)
+    let size = 0.11
+    let grid = redfacet.VoxelGrid.from_point_cloud(cloud, size)?
+    let small = cloud.voxel_down_sample(size)?
+    let box = cloud.bounds()
+    let film = Film.new("voxels", view(box, 0.0, 0.45, 0.6))?
+    let style_points = viz.Style { point_size: 2.5 }
+    film.shot([.Cloud(cloud.clone())], style_points, "30000 points", 10u64)?
+    let cubes = grid.to_triangle_mesh()
+    for step in 1u64..29u64 {
+        let cut = box.min.x + box.extent().x * step.to_f64() / 28.0
+        // cubes left of the sweep, points right of it
+        let keep: Vec<u32> = []
+        for i in 0u64..cloud.len() {
+            if cloud.points[i].x > cut { keep.push(i.to_u32()) }
+        }
+        let rest = cloud.select_by_index(keep.view_of(), false)
+        let part = cubes.crop(redfacet.Aabb { min: box.min.sub(redfacet.vec3(1.0, 1.0, 1.0)), max: redfacet.vec3(cut, box.max.y + 1.0, box.max.z + 1.0) })
+        film.shot([.Cloud(rest), .Mesh(part)], viz.Style { point_size: 2.5, show_edges: true, flat_shading: true, edge_color: redfacet.vec3(1.0, 1.0, 1.0) }, "cutting space into cubes", 1u64)?
+    }
+    let occupied = grid.len()
+    film.shot([.Mesh(grid.to_triangle_mesh())], viz.Style { show_edges: true, flat_shading: true, edge_color: redfacet.vec3(1.0, 1.0, 1.0) }, "$occupied cubes have points", 12u64)?
+    let kept = small.len()
+    film.shot([.Cloud(small)], viz.Style { point_size: 6.0 }, "one point per cube: $kept points", 18u64)?
+    film.finish(10u64)?
+}
+
+// Normal estimation: fit a plane to the neighbours of each point.
+priv fn normals() needs { viz.Gpu, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { viz.Error, std.sys.IoError, image.Error, redfacet.Error } {
+    let cloud = knot(300u64, 40u64).sample_points_poisson_disk(2600u64, 4u64, 8u64)?
+    // the mesh normals only choose the side; the direction is estimated from the points
+    cloud.estimate_normals(.Knn { k: 24u64 })
+    let box = cloud.bounds()
+    let n = cloud.len()
+    let order: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0u64..n { order.push(i.to_u32()) }
+    let xs: Vec<f64> = [p.x for p in cloud.points]
+    order.sort_by({ (a: u32, b: u32) -> std.Ordering => if xs[a.to_u64()] < xs[b.to_u64()] { .Less } else if xs[a.to_u64()] > xs[b.to_u64()] { .Greater } else { .Equal } })
+    let tree = redfacet.KdTree.new(cloud.points.view_of())
+    let film = Film.new("normals", view(box, 0.0, 0.45, 0.6))?
+    let steps = 56u64
+    for step in 1u64..steps + 1u64 {
+        let upto = n * step / steps
+        let shown = cloud.clone()
+        shown.paint_uniform_color(gray())
+        let hairs = redfacet.LineSet { points: [], lines: [], colors: [] }
+        for k in 0u64..upto {
+            let i = order[k].to_u64()
+            let p = cloud.points[i]
+            let dir = cloud.normals[i]
+            let color = dir.scale(0.5).add(redfacet.vec3(0.5, 0.5, 0.5))
+            shown.colors[i] = color
+            let base = hairs.points.len().to_u32()
+            hairs.points.push(p)
+            hairs.points.push(p.add(dir.scale(0.13)))
+            hairs.lines.push([base, base + 1u32])
+            hairs.colors.push(color)
+        }
+        let here = order[upto - 1u64].to_u64()
+        if step < steps {
+            for nb in tree.knn(cloud.points[here], 24u64) { shown.colors[nb.index.to_u64()] = gold() }
+        }
+        film.shot([.Cloud(shown), .Lines(hairs)], viz.Style { point_size: 5.0, lighting: false }, "fitting a plane to 24 neighbours   $upto of $n normals", if step == steps { 18u64 } else { 1u64 })?
+    }
+    film.finish(10u64)?
+}
+
+priv fn run() needs { viz.Gpu, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { viz.Error, std.sys.IoError, image.Error, redfacet.Error } {
+    ransac()?
+    dbscan()?
+    icp()?
+    farthest()?
+    decimation()?
+    smoothing()?
+    voxels()?
+    normals()?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { viz.Gpu, std.sys.Host, std.tasks.PoolTasks } {
+        let status = try {
+            run()?
+            0u8
+        } catch {
+            viz.Error.Window { message } => { std.sys.Stdio.eprintln(message); 1u8 }
+            redfacet.Error.InvalidArgument { message } => { std.sys.Stdio.eprintln(message); 2u8 }
+            _ => { std.sys.Stdio.eprintln("could not write the frames"); 3u8 }
+        }
+        status
+    }
+}

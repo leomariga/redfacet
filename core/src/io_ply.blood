@@ -1,0 +1,280 @@
+namespace redfacet
+
+// PLY: text, binary little endian and binary big endian; any property types; polygons are split
+// into triangles. Unknown elements and properties are skipped.
+
+@derive(Copy, Eq)
+priv enum PlyType { I8, U8, I16, U16, I32, U32, F32, F64 }
+
+priv fn PlyType.size(t: PlyType) -> u64 {
+    match t {
+        .I8 | .U8 => 1u64,
+        .I16 | .U16 => 2u64,
+        .I32 | .U32 | .F32 => 4u64,
+        .F64 => 8u64,
+    }
+}
+
+priv struct PlyProperty {
+    name: str
+    kind: PlyType
+    list: Option<PlyType> // the type of the length, for list properties
+}
+
+priv struct PlyElement {
+    name: str
+    count: u64
+    properties: Vec<PlyProperty>
+}
+
+priv struct PlyHeader {
+    ascii: bool
+    big_endian: bool
+    elements: Vec<PlyElement>
+    body: u64
+}
+
+priv fn ply_type(data: [u8], span: (u64, u64), line: u64) -> PlyType fails { Error } {
+    if same(data, span, "float") || same(data, span, "float32") { return .F32 }
+    if same(data, span, "double") || same(data, span, "float64") { return .F64 }
+    if same(data, span, "uchar") || same(data, span, "uint8") { return .U8 }
+    if same(data, span, "int") || same(data, span, "int32") { return .I32 }
+    if same(data, span, "uint") || same(data, span, "uint32") { return .U32 }
+    if same(data, span, "char") || same(data, span, "int8") { return .I8 }
+    if same(data, span, "short") || same(data, span, "int16") { return .I16 }
+    if same(data, span, "ushort") || same(data, span, "uint16") { return .U16 }
+    fail .Parse { line, message: "unknown PLY type" }
+}
+
+priv fn text_of(data: [u8], span: (u64, u64)) -> str {
+    std.text.from_utf8_lossy(data[span.0..span.1])
+}
+
+priv fn ply_header(data: [u8]) -> PlyHeader fails { Error } {
+    let at = 0u64
+    let line = 1u64
+    if !same(data, word(data, mut at), "ply") { fail .Parse { line, message: "not a PLY file" } }
+    next_line_start(data, mut at)
+    let h = PlyHeader { ascii: true, big_endian: false, elements: [], body: 0u64 }
+    let format_seen = false
+    while true {
+        line += 1u64
+        if at >= data.len() { fail .Parse { line, message: "the header never ends" } }
+        let tag = word(data, mut at)
+        if same(data, tag, "format") {
+            let kind = word(data, mut at)
+            format_seen = true
+            if same(data, kind, "binary_little_endian") {
+                h.ascii = false
+            } else if same(data, kind, "binary_big_endian") {
+                h.ascii = false
+                h.big_endian = true
+            } else if !same(data, kind, "ascii") {
+                fail .Parse { line, message: "unknown PLY format" }
+            }
+        } else if same(data, tag, "element") {
+            let name = text_of(data, word(data, mut at))
+            let count = count_of(integer(data, mut at, line)?, line)?
+            h.elements.push(PlyElement { name, count, properties: [] })
+        } else if same(data, tag, "property") {
+            let n = h.elements.len()
+            if n == 0u64 { fail .Parse { line, message: "a property before any element" } }
+            let first = word(data, mut at)
+            let list: Option<PlyType> = .None
+            let kind = if same(data, first, "list") {
+                let length = ply_type(data, word(data, mut at), line)?
+                list = .Some(length)
+                ply_type(data, word(data, mut at), line)?
+            } else {
+                ply_type(data, first, line)?
+            }
+            let name = text_of(data, word(data, mut at))
+            h.elements[n - 1u64].properties.push(PlyProperty { name, kind, list })
+        } else if same(data, tag, "end_header") {
+            next_line_start(data, mut at)
+            break
+        }
+        next_line_start(data, mut at)
+    }
+    if !format_seen { fail .Parse { line, message: "no format line" } }
+    h.body = at
+    h
+}
+
+// One binary scalar as f64, advancing the cursor.
+priv fn scalar(data: [u8], mut at: u64, kind: PlyType, big: bool) -> f64 fails { Error } {
+    let size = kind.size()
+    if at + size > data.len() { fail .Parse { line: 0u64, message: "the file ends early" } }
+    let raw = 0u64
+    for i in 0u64..size {
+        let b = data[at + i].to_u64()
+        let shift = if big { (size - 1u64 - i) * 8u64 } else { i * 8u64 }
+        raw = raw | (b << shift.to_u32())
+    }
+    at += size
+    match kind {
+        .U8 | .U16 | .U32 => raw.to_f64(),
+        .I8 => { let v = raw.to_i64(); (if v > 127i64 { v - 256i64 } else { v }).to_f64() }
+        .I16 => { let v = raw.to_i64(); (if v > 32767i64 { v - 65536i64 } else { v }).to_f64() }
+        .I32 => { let v = raw.to_i64(); (if v > 2147483647i64 { v - 4294967296i64 } else { v }).to_f64() }
+        .F32 => std.f32.from_bits(raw.to_u32()).to_f64(),
+        .F64 => std.f64.from_bits(raw),
+    }
+}
+
+// Where a vertex property goes: 0..2 position, 3..5 normal, 6..8 colour, 9 nowhere.
+priv fn slot_of(name: str) -> u64 {
+    match name {
+        "x" => 0u64,
+        "y" => 1u64,
+        "z" => 2u64,
+        "nx" => 3u64,
+        "ny" => 4u64,
+        "nz" => 5u64,
+        "red" | "diffuse_red" => 6u64,
+        "green" | "diffuse_green" => 7u64,
+        "blue" | "diffuse_blue" => 8u64,
+        _ => 9u64,
+    }
+}
+
+fn decode_ply(data: [u8]) -> TriangleMesh fails { Error } {
+    let h = ply_header(data)?
+    let m = TriangleMesh {}
+    let at = h.body
+    let line = 0u64
+    let corners: Vec<u32> = []
+    for e in 0u64..h.elements.len() {
+        let is_vertex = h.elements[e].name == "vertex"
+        let is_face = h.elements[e].name == "face"
+        let count = h.elements[e].count
+        let width = h.elements[e].properties.len()
+        // resolve the names once, not for every row
+        let slots: Vec<u64> = []
+        let scales: Vec<f64> = []
+        let has_normals = false
+        let has_colors = false
+        for p in h.elements[e].properties {
+            let slot = if is_vertex && p.list.is_none() { slot_of(p.name) } else { 9u64 }
+            slots.push(slot)
+            scales.push(match p.kind {
+                .U8 => 1.0 / 255.0,
+                .U16 => 1.0 / 65535.0,
+                _ => 1.0,
+            })
+            if slot >= 3u64 && slot <= 5u64 { has_normals = true }
+            if slot >= 6u64 && slot <= 8u64 { has_colors = true }
+        }
+        // each row takes at least one byte, so a larger count cannot be honest
+        if count > data.len() { fail .Parse { line: 0u64, message: "more elements than the file can hold" } }
+        if is_vertex {
+            m.vertices.reserve(count)
+            if has_normals { m.vertex_normals.reserve(count) }
+            if has_colors { m.vertex_colors.reserve(count) }
+        }
+        let row: [f64; 10] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for _ in 0u64..count {
+            if h.ascii { skip_blank(data, mut at, mut line) }
+            for k in 0u64..width {
+                let kind = h.elements[e].properties[k].kind
+                let list = h.elements[e].properties[k].list
+                if list is .Some(length_kind) {
+                    let n = if h.ascii {
+                        count_of(integer(data, mut at, line)?, line)?
+                    } else {
+                        count_of(scalar(data, mut at, length_kind, h.big_endian)?.to_i64(), line)?
+                    }
+                    if n > data.len() { fail .Parse { line: 0u64, message: "a list longer than the file" } }
+                    corners.clear()
+                    for _ in 0u64..n {
+                        let v = if h.ascii { number(data, mut at, line)? } else { scalar(data, mut at, kind, h.big_endian)? }
+                        corners.push(count_of(v.to_i64(), line)?.to_u32())
+                    }
+                    if is_face && n >= 3u64 {
+                        let name = h.elements[e].properties[k].name
+                        if name == "vertex_indices" || name == "vertex_index" { push_fan(mut m.triangles, corners.view_of()) }
+                    }
+                } else {
+                    let v = if h.ascii { number(data, mut at, line)? } else { scalar(data, mut at, kind, h.big_endian)? }
+                    let slot = slots[k]
+                    if slot < 9u64 { row[slot] = if slot >= 6u64 { v * scales[k] } else { v } }
+                }
+            }
+            if h.ascii {
+                next_line_start(data, mut at)
+                line += 1u64
+            }
+            if is_vertex {
+                m.vertices.push(vec3(row[0u64], row[1u64], row[2u64]))
+                if has_normals { m.vertex_normals.push(vec3(row[3u64], row[4u64], row[5u64])) }
+                if has_colors { m.vertex_colors.push(vec3(row[6u64], row[7u64], row[8u64])) }
+            }
+        }
+    }
+    m
+}
+
+fn encode_ply(m: TriangleMesh, ascii: bool) -> Vec<u8> {
+    let normals = m.has_vertex_normals()
+    let colors = m.has_vertex_colors()
+    let out = std.bytes.Bytes.with_capacity(256u64 + m.vertices.len() * 64u64 + m.triangles.len() * 16u64)
+    let format = if ascii { "ascii" } else { "binary_little_endian" }
+    out.push_str("ply\nformat $format 1.0\ncomment redfacet\nelement vertex ${m.vertices.len()}\n")
+    out.push_str("property double x\nproperty double y\nproperty double z\n")
+    if normals { out.push_str("property double nx\nproperty double ny\nproperty double nz\n") }
+    if colors { out.push_str("property uchar red\nproperty uchar green\nproperty uchar blue\n") }
+    if m.triangles.len() > 0u64 {
+        out.push_str("element face ${m.triangles.len()}\nproperty list uchar uint vertex_indices\n")
+    }
+    out.push_str("end_header\n")
+    for i in 0u64..m.vertices.len() {
+        let p = m.vertices[i]
+        if ascii {
+            out.push_str("${p.x} ${p.y} ${p.z}")
+            if normals {
+                let n = m.vertex_normals[i]
+                out.push_str(" ${n.x} ${n.y} ${n.z}")
+            }
+            if colors {
+                let k = m.vertex_colors[i]
+                out.push_str(" ${byte_of(k.x)} ${byte_of(k.y)} ${byte_of(k.z)}")
+            }
+            out.push_byte('\n')
+        } else {
+            push_f64(mut out, p.x)
+            push_f64(mut out, p.y)
+            push_f64(mut out, p.z)
+            if normals {
+                let n = m.vertex_normals[i]
+                push_f64(mut out, n.x)
+                push_f64(mut out, n.y)
+                push_f64(mut out, n.z)
+            }
+            if colors {
+                let k = m.vertex_colors[i]
+                raw_byte(mut out, byte_of(k.x))
+                raw_byte(mut out, byte_of(k.y))
+                raw_byte(mut out, byte_of(k.z))
+            }
+        }
+    }
+    for t in m.triangles {
+        if ascii {
+            out.push_str("3 ${t[0]} ${t[1]} ${t[2]}\n")
+        } else {
+            raw_byte(mut out, 3u8)
+            out.push_u32_le(t[0])
+            out.push_u32_le(t[1])
+            out.push_u32_le(t[2])
+        }
+    }
+    out.into_vec()
+}
+
+fn push_f64(mut out: std.bytes.Bytes, v: f64) { out.push_u64_le(v.to_bits()) }
+
+// Any byte, not only ASCII.
+fn raw_byte(mut out: std.bytes.Bytes, b: u8) {
+    let one: [u8; 1] = [b]
+    out.push_bytes(one)
+}

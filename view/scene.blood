@@ -1,0 +1,219 @@
+namespace viz
+
+/// Something that can be drawn.
+pub enum Geometry {
+    Cloud(redfacet.PointCloud)
+    Mesh(redfacet.TriangleMesh)
+    Lines(redfacet.LineSet)
+}
+
+/// How colours are chosen.
+@derive(Copy, Eq)
+pub enum Coloring {
+    /// The geometry's own colours; without them, a default for meshes and height for points.
+    Own
+    /// A gradient along the vertical (y) axis.
+    Height
+    /// Normal directions as colours.
+    Normals
+}
+
+/// The look of a window or a rendered image.
+pub struct Style {
+    pub point_size: f64 = 3.0
+    pub background_top: math.DVec3 = math.DVec3 { x: 0.13, y: 0.14, z: 0.18 }
+    pub background_bottom: math.DVec3 = math.DVec3 { x: 0.04, y: 0.04, z: 0.06 }
+    /// Colour of meshes that have none.
+    pub mesh_color: math.DVec3 = math.DVec3 { x: 0.86, y: 0.17, z: 0.27 }
+    pub line_color: math.DVec3 = math.DVec3 { x: 0.92, y: 0.92, z: 0.95 }
+    pub edge_color: math.DVec3 = math.DVec3 { x: 0.08, y: 0.02, z: 0.04 }
+    pub lighting: bool = true
+    pub wireframe: bool = false
+    /// Draws the triangle edges over meshes: the faceted look.
+    pub show_edges: bool = false
+    /// Flat (per triangle) instead of smooth shading.
+    pub flat_shading: bool = false
+    pub show_axes: bool = false
+    pub coloring: Coloring = .Own
+}
+
+/// The smallest box around everything.
+pub fn bounds_of(geometries: [Geometry]) -> redfacet.Aabb {
+    let points: Vec<math.DVec3> = []
+    for g in geometries {
+        let box = match g {
+            .Cloud(c) => c.bounds(),
+            .Mesh(m) => m.bounds(),
+            .Lines(l) => redfacet.Aabb.from_points(l.points.view_of()),
+        }
+        let used = match g {
+            .Cloud(c) => c.len() > 0u64,
+            .Mesh(m) => m.vertices.len() > 0u64,
+            .Lines(l) => l.points.len() > 0u64,
+        }
+        if used {
+            points.push(box.min)
+            points.push(box.max)
+        }
+    }
+    redfacet.Aabb.from_points(points.view_of())
+}
+
+// One vertex as nine floats: position relative to the scene's origin, normal, colour.
+priv fn put(mut out: Vec<f32>, p: math.DVec3, n: math.DVec3, k: math.DVec3) {
+    out.push(p.x.to_f32())
+    out.push(p.y.to_f32())
+    out.push(p.z.to_f32())
+    out.push(n.x.to_f32())
+    out.push(n.y.to_f32())
+    out.push(n.z.to_f32())
+    out.push(k.x.to_f32())
+    out.push(k.y.to_f32())
+    out.push(k.z.to_f32())
+}
+
+priv struct Palette {
+    coloring: Coloring
+    low: f64
+    span: f64
+}
+
+priv fn Palette.pick(p: Palette, position: math.DVec3, normal: math.DVec3, own: Option<math.DVec3>, fallback: math.DVec3) -> math.DVec3 {
+    match p.coloring {
+        .Own => own ?? fallback,
+        .Height => height_color((position.y - p.low) / p.span),
+        .Normals => normal.scale(0.5).add(redfacet.vec3(0.5, 0.5, 0.5)),
+    }
+}
+
+// The ends of the colour map are nearly black, which vanishes on a dark background.
+priv fn height_color(t: f64) -> math.DVec3 { redfacet.colormap(0.12 + 0.76 * t) }
+
+// What the GPU holds for one geometry.
+struct Item {
+    handle: i32
+    edges: i32 // the triangle edges of a mesh, or -1
+    kind: i32 // 0 points, 1 lines, 2 triangles
+    lit: bool
+}
+
+fn upload(geometries: [Geometry], style: Style, origin: math.DVec3, box: redfacet.Aabb) -> Vec<Item> needs { Gpu } {
+    Gpu.clear_scene()
+    let zero = redfacet.vec3(0.0, 0.0, 0.0)
+    let palette = Palette { coloring: style.coloring, low: box.min.y, span: std.f64.max(box.extent().y, 1.0e-12) }
+    let items: Vec<Item> = []
+    let vertices: Vec<f32> = []
+    let indices: Vec<u32> = []
+    for g in geometries {
+        vertices.clear()
+        indices.clear()
+        match g {
+            .Cloud(c) => {
+                let normals = c.has_normals()
+                let colors = c.has_colors()
+                for i in 0u64..c.len() {
+                    let p = c.points[i]
+                    let n = if normals { c.normals[i] } else { zero }
+                    let own: Option<math.DVec3> = if colors { .Some(c.colors[i]) } else { .None }
+                    let by_height = height_color((p.y - palette.low) / palette.span)
+                    put(mut vertices, p.sub(origin), n, palette.pick(p, n, own, by_height))
+                }
+                let handle = Gpu.add(0i32, vertices.view_of(), indices.view_of())
+                items.push(Item { handle, edges: -1i32, kind: 0i32, lit: normals })
+            }
+            .Lines(l) => {
+                let colors = l.colors.len() == l.lines.len()
+                for s in 0u64..l.lines.len() {
+                    for end in l.lines[s] {
+                        let p = l.points[end.to_u64()]
+                        let k = if colors { l.colors[s] } else { style.line_color }
+                        put(mut vertices, p.sub(origin), zero, k)
+                    }
+                }
+                let handle = Gpu.add(1i32, vertices.view_of(), indices.view_of())
+                items.push(Item { handle, edges: -1i32, kind: 1i32, lit: false })
+            }
+            .Mesh(m) => {
+                let colors = m.has_vertex_colors()
+                let flat = style.flat_shading || !m.has_vertex_normals()
+                if flat {
+                    // three vertices of their own per triangle
+                    for t in m.triangles {
+                        let n = redfacet.face_normal(m.vertices[t[0].to_u64()], m.vertices[t[1].to_u64()], m.vertices[t[2].to_u64()])
+                        for v in t {
+                            let i = v.to_u64()
+                            let p = m.vertices[i]
+                            let own: Option<math.DVec3> = if colors { .Some(m.vertex_colors[i]) } else { .None }
+                            put(mut vertices, p.sub(origin), n, palette.pick(p, n, own, style.mesh_color))
+                        }
+                    }
+                } else {
+                    for i in 0u64..m.vertices.len() {
+                        let p = m.vertices[i]
+                        let n = m.vertex_normals[i]
+                        let own: Option<math.DVec3> = if colors { .Some(m.vertex_colors[i]) } else { .None }
+                        put(mut vertices, p.sub(origin), n, palette.pick(p, n, own, style.mesh_color))
+                    }
+                    for t in m.triangles {
+                        for v in t { indices.push(v) }
+                    }
+                }
+                let handle = Gpu.add(2i32, vertices.view_of(), indices.view_of())
+                let edges = -1i32
+                if style.show_edges {
+                    vertices.clear()
+                    indices.clear()
+                    for p in m.vertices { put(mut vertices, p.sub(origin), zero, style.edge_color) }
+                    for t in m.triangles {
+                        for k in 0u64..3u64 {
+                            indices.push(t[k])
+                            indices.push(t[(k + 1u64) % 3u64])
+                        }
+                    }
+                    edges = Gpu.add(1i32, vertices.view_of(), indices.view_of())
+                }
+                items.push(Item { handle, edges, kind: 2i32, lit: true })
+            }
+        }
+    }
+    items
+}
+
+// The uniform block of `rf_draw`.
+fn draw_items(items: Vec<Item>, camera: Camera, style: Style, origin: math.DVec3, aspect: f64, scale: f64) needs { Gpu } {
+    let mvp = camera.matrix(aspect, origin)
+    // normals into camera space: the inverse of the camera's orientation is its transpose
+    let turn = camera.orientation.transpose()
+    let uniforms: Vec<f32> = Vec.with_capacity<f32>(33u64)
+    for column in [mvp.x_axis, mvp.y_axis, mvp.z_axis, mvp.w_axis] {
+        uniforms.push(column.x.to_f32())
+        uniforms.push(column.y.to_f32())
+        uniforms.push(column.z.to_f32())
+        uniforms.push(column.w.to_f32())
+    }
+    for axis in [redfacet.vec3(1.0, 0.0, 0.0), redfacet.vec3(0.0, 1.0, 0.0), redfacet.vec3(0.0, 0.0, 1.0)] {
+        let column = turn.mul_vec3(axis)
+        uniforms.push(column.x.to_f32())
+        uniforms.push(column.y.to_f32())
+        uniforms.push(column.z.to_f32())
+    }
+    uniforms.push((style.point_size * scale).to_f32())
+    for _ in 0u64..7u64 { uniforms.push(0.0f32) }
+    for item in items {
+        uniforms[26u64] = if style.lighting && item.lit { 1.0f32 } else { 0.0f32 }
+        uniforms[27u64] = if style.wireframe && item.kind == 2i32 { 1.0f32 } else { 0.0f32 }
+        uniforms[32u64] = if item.edges >= 0i32 { 1.0f32 } else { 0.0f32 }
+        Gpu.draw(item.handle, uniforms.view_of())
+        if item.edges >= 0i32 && !style.wireframe {
+            uniforms[26u64] = 0.0f32
+            uniforms[32u64] = 0.0f32
+            Gpu.draw(item.edges, uniforms.view_of())
+        }
+    }
+}
+
+fn background(style: Style) -> [f32; 6] {
+    let a = style.background_top
+    let b = style.background_bottom
+    [a.x.to_f32(), a.y.to_f32(), a.z.to_f32(), b.x.to_f32(), b.y.to_f32(), b.z.to_f32()]
+}

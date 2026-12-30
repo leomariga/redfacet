@@ -1,0 +1,141 @@
+namespace redfacet
+
+// STL (binary and text). Vertices with identical coordinates are welded while reading, so the mesh
+// comes out connected.
+
+fn decode_stl(data: [u8]) -> TriangleMesh fails { Error } {
+    let n = data.len()
+    if n >= 84u64 {
+        let count = le_u32(data, 80u64).to_u64()
+        if n == 84u64 + count * 50u64 { return decode_stl_binary(data, count) }
+    }
+    decode_stl_text(data)?
+}
+
+priv struct Welder {
+    seen: Map<PointKey, u32>
+    mesh: TriangleMesh
+}
+
+priv fn Welder.vertex(mut w: Welder, p: math.DVec3) -> u32 {
+    let key = PointKey.of(p)
+    if w.seen.lookup(key) is .Some(i) { return i }
+    let i = w.mesh.vertices.len().to_u32()
+    w.mesh.vertices.push(p)
+    w.seen.insert(key, i)
+    i
+}
+
+priv fn decode_stl_binary(data: [u8], count: u64) -> TriangleMesh {
+    let w = Welder { seen: Map.new<PointKey, u32>(), mesh: TriangleMesh {} }
+    for f in 0u64..count {
+        let at = 84u64 + f * 50u64
+        let corners: [u32; 3] = [0u32, 0u32, 0u32]
+        for k in 0u64..3u64 {
+            let p = at + 12u64 + k * 12u64
+            corners[k] = w.vertex(vec3(le_f32(data, p), le_f32(data, p + 4u64), le_f32(data, p + 8u64)))
+        }
+        w.mesh.triangles.push(corners)
+        w.mesh.triangle_normals.push(vec3(le_f32(data, at), le_f32(data, at + 4u64), le_f32(data, at + 8u64)))
+    }
+    let Welder { mesh, .. } = w
+    mesh
+}
+
+priv fn decode_stl_text(data: [u8]) -> TriangleMesh fails { Error } {
+    let w = Welder { seen: Map.new<PointKey, u32>(), mesh: TriangleMesh {} }
+    let at = 0u64
+    let line = 1u64
+    let corners: Vec<u32> = []
+    skip_blank(data, mut at, mut line)
+    let first = at
+    if !same(data, word(data, mut first), "solid") { fail .Parse { line, message: "not an STL file" } }
+    while at < data.len() {
+        let tag = word(data, mut at)
+        if same(data, tag, "facet") {
+            let _normal = word(data, mut at)
+            let x = number(data, mut at, line)?
+            let y = number(data, mut at, line)?
+            let z = number(data, mut at, line)?
+            w.mesh.triangle_normals.push(vec3(x, y, z))
+            corners.clear()
+        } else if same(data, tag, "vertex") {
+            let x = number(data, mut at, line)?
+            let y = number(data, mut at, line)?
+            let z = number(data, mut at, line)?
+            corners.push(w.vertex(vec3(x, y, z)))
+        } else if same(data, tag, "endfacet") {
+            if corners.len() != 3u64 { fail .Parse { line, message: "a facet needs three vertices" } }
+            w.mesh.triangles.push([corners[0u64], corners[1u64], corners[2u64]])
+        }
+        next_line_start(data, mut at)
+        line += 1u64
+    }
+    if w.mesh.triangles.len() != w.mesh.triangle_normals.len() {
+        fail .Parse { line, message: "unfinished facet" }
+    }
+    let Welder { mesh, .. } = w
+    mesh
+}
+
+fn encode_stl(m: TriangleMesh, ascii: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(84u64 + m.triangles.len() * 50u64)
+    if ascii {
+        out.push_str("solid redfacet\n")
+        for t in m.triangles {
+            let a = m.vertices[t[0].to_u64()]
+            let b = m.vertices[t[1].to_u64()]
+            let c = m.vertices[t[2].to_u64()]
+            let n = face_normal(a, b, c)
+            out.push_str("facet normal ${n.x} ${n.y} ${n.z}\n outer loop\n")
+            for p in [a, b, c] { out.push_str("  vertex ${p.x} ${p.y} ${p.z}\n") }
+            out.push_str(" endloop\nendfacet\n")
+        }
+        out.push_str("endsolid redfacet\n")
+    } else {
+        for _ in 0u64..80u64 { out.push_byte(' ') }
+        out.push_u32_le(m.triangles.len().to_u32())
+        // one whole facet at a time: normal, three corners and two unused bytes
+        let record: [u8; 50] = [0u8; 50]
+        for t in m.triangles {
+            let a = m.vertices[t[0].to_u64()]
+            let b = m.vertices[t[1].to_u64()]
+            let c = m.vertices[t[2].to_u64()]
+            put_point(mut record, 0u64, face_normal(a, b, c))
+            put_point(mut record, 12u64, a)
+            put_point(mut record, 24u64, b)
+            put_point(mut record, 36u64, c)
+            out.push_bytes(record)
+        }
+    }
+    out.into_vec()
+}
+
+// Three little-endian 32-bit floats.
+@inline(always)
+priv fn put_point(mut record: [u8; 50], at: u64, p: math.DVec3) {
+    let values: [u32; 3] = [p.x.to_f32().to_bits(), p.y.to_f32().to_bits(), p.z.to_f32().to_bits()]
+    for k in 0u64..3u64 {
+        let v = values[k]
+        let start = at + k * 4u64
+        record[start] = (v & 255u32).to_u8()
+        record[start + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+        record[start + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+        record[start + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+    }
+}
+
+/// The unit normal of a counter-clockwise triangle; zero if it has no area.
+pub fn face_normal(a: math.DVec3, b: math.DVec3, c: math.DVec3) -> math.DVec3 {
+    b.sub(a).cross(c.sub(a)).normalize_or_zero()
+}
+
+fn le_u32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1u64].to_u32() << 8u32) | (data[at + 2u64].to_u32() << 16u32) | (data[at + 3u64].to_u32() << 24u32)
+}
+
+fn le_u64(data: [u8], at: u64) -> u64 {
+    le_u32(data, at).to_u64() | (le_u32(data, at + 4u64).to_u64() << 32u32)
+}
+
+fn le_f32(data: [u8], at: u64) -> f64 { std.f32.from_bits(le_u32(data, at)).to_f64() }

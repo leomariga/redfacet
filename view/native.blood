@@ -1,0 +1,17 @@
+namespace viz
+
+/// The window and GPU functions in `shim.c`. Programs that draw provide this: `provide { viz.Gpu }`.
+pub extern service Gpu {
+    fn open(title: [u8], width: i32, height: i32, visible: i32) -> i32 = "rf_open"
+    fn close() = "rf_close"
+    fn clear_scene() = "rf_clear_scene"
+    fn add(kind: i32, vertices: [f32], indices: [u32]) -> i32 = "rf_add"
+    fn begin(width: i32, height: i32, colors: [f32]) -> i32 = "rf_begin"
+    fn draw(handle: i32, uniforms: [f32]) = "rf_draw"
+    fn width() -> i32 = "rf_width"
+    fn height() -> i32 = "rf_height"
+    fn read(mut pixels: [u8]) -> i32 = "rf_read"
+    fn swap() = "rf_swap"
+    fn wait() -> i32 = "rf_wait"
+    fn event(mut out: [f64]) -> i32 = "rf_event"
+}

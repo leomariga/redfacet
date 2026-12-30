@@ -1,0 +1,10 @@
+/// `redfacet`: 3D data processing in Blood. Point clouds, triangle meshes, neighbour search,
+/// registration and file formats. Pure Blood: no FFI and no `unsafe`; the viewer is a separate package.
+Package {
+    name: "redfacet"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Fs, .Scheduler]
+    test_caps: [.Fs, .Env, .Scheduler]
+    deps: [Dep { name: "math", source: .Blood }]
+}

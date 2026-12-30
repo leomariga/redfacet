@@ -1,0 +1,137 @@
+namespace redfacet
+
+priv fn sample_cloud() -> PointCloud {
+    let c = PointCloud { points: random_points(50u64, 3u64) }
+    c.normals = sphere_points(50u64)
+    for i in 0u64..50u64 {
+        let k = (i % 5u64).to_f64() * 0.2
+        c.colors.push(vec3(k, 1.0 - k, 0.0))
+    }
+    c
+}
+
+priv fn square() -> TriangleMesh {
+    TriangleMesh {
+        vertices: [vec3(0.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), vec3(1.0, 1.0, 0.0), vec3(0.0, 1.0, 0.25)],
+        triangles: [[0u32, 1u32, 2u32], [0u32, 2u32, 3u32]],
+    }
+}
+
+priv fn same_cloud(a: PointCloud, b: PointCloud, normals: bool, colors: bool) -> bool {
+    if a.len() != b.len() || b.has_normals() != normals || b.has_colors() != colors { return false }
+    for i in 0u64..a.len() {
+        if !close(a.points[i], b.points[i], 1.0e-12) { return false }
+        if normals && !close(a.normals[i], b.normals[i], 1.0e-12) { return false }
+        if colors && !close(a.colors[i], b.colors[i], 0.003) { return false }
+    }
+    true
+}
+
+test "point clouds survive every format" {
+    let c = sample_cloud()
+    for ascii in [true, false] {
+        for format in ["ply", "pcd"] {
+            let bytes = encode_point_cloud(c, format, ascii)?
+            assert same_cloud(c, decode_point_cloud(bytes.view_of(), format)?, true, true)
+        }
+    }
+    assert same_cloud(c, decode_point_cloud(encode_point_cloud(c, "xyz", true)?.view_of(), "xyz")?, false, false)
+    assert same_cloud(c, decode_point_cloud(encode_point_cloud(c, "xyzn", true)?.view_of(), "xyzn")?, true, false)
+    assert same_cloud(c, decode_point_cloud(encode_point_cloud(c, "xyzrgb", true)?.view_of(), "xyzrgb")?, false, true)
+    assert same_cloud(c, decode_point_cloud(encode_point_cloud(c, "pts", true)?.view_of(), "pts")?, false, true)
+}
+
+test "meshes survive every format" {
+    let m = square()
+    for format in ["ply", "obj", "stl", "off"] {
+        for ascii in [true, false] {
+            let bytes = encode_triangle_mesh(m, format, ascii)?
+            let back = decode_triangle_mesh(bytes.view_of(), format)?
+            assert back.vertices.len() == 4u64
+            assert back.triangles.len() == 2u64
+            for t in 0u64..2u64 {
+                for k in 0u64..3u64 {
+                    let a = m.vertices[m.triangles[t][k].to_u64()]
+                    let b = back.vertices[back.triangles[t][k].to_u64()]
+                    assert close(a, b, 1.0e-7)
+                }
+            }
+        }
+    }
+}
+
+test "obj corners with textures, normals, negative indices and polygons" {
+    let text = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvn 0 0 1\nf 1/1/1 2/1/1 3/1/1 4/1/1\nf -4//-1 -3//-1 -2//-1\n"
+    let m = decode_triangle_mesh(text, "obj")?
+    assert m.triangles.len() == 3u64
+    assert m.has_vertex_normals()
+    assert m.triangles[2u64][0] == 0u32
+}
+
+test "big endian and integer ply, with unknown elements skipped" {
+    let head = "ply\nformat binary_big_endian 1.0\nelement vertex 1\nproperty short x\nproperty int y\nproperty float z\nproperty list uchar float weights\nelement edge 1\nproperty int a\nend_header\n"
+    let data = std.bytes.Bytes.new()
+    data.push_str(head)
+    data.push_u16_be(65535u16) // -1
+    data.push_u32_be(7u32)
+    data.push_u32_be((2.5f64).to_f32().to_bits())
+    raw_byte(mut data, 1u8)
+    data.push_u32_be(0u32)
+    data.push_u32_be(3u32)
+    let bytes = data.into_vec()
+    let c = decode_point_cloud(bytes.view_of(), "ply")?
+    assert c.len() == 1u64
+    assert close(c.points[0u64], vec3(-1.0, 7.0, 2.5), 0.0)
+}
+
+test "broken files fail instead of trapping" {
+    let cases: Vec<(str, str)> = [
+        ("ply", "ply\nformat ascii 1.0\nelement vertex 99999999\nproperty float x\nend_header\n"),
+        ("ply", "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\n"),
+        ("ply", "nope"),
+        ("ply", "ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty double x\nend_header\nab"),
+        ("obj", "v 0 0 0\nf 1 2 3\n"),
+        ("obj", "v 0 zero 0\n"),
+        ("off", "OFF\n3 1 0\n0 0 0\n"),
+        ("off", "OFF\n1 1 0\n0 0 0\n3 0 1 2\n"),
+        ("stl", "solid x\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nendloop\nendfacet\n"),
+        ("xyz", "1 2\n"),
+        ("pts", "5\n1 2 3\n"),
+        ("pcd", "FIELDS x y z\nPOINTS 5\nDATA binary\nxx"),
+        ("pcd", "FIELDS x y z\nPOINTS 1\nDATA binary_compressed\n"),
+    ]
+    for pair in cases {
+        let failed = try {
+            let _c = decode_point_cloud(pair.1, pair.0)?
+            false
+        } catch {
+            Error.Parse { .. } => true,
+            Error.Unsupported { .. } => true,
+            Error.InvalidArgument { .. } => true,
+        }
+        assert failed
+    }
+}
+
+test "files are written and read back" {
+    provide { std.sys.MemFs } {
+        let c = sample_cloud()
+        write_point_cloud("cloud.PLY", c, false)?
+        assert same_cloud(c, read_point_cloud("cloud.PLY")?, true, true)
+        write_triangle_mesh("m.stl", square(), false)?
+        assert read_triangle_mesh("m.stl")?.triangles.len() == 2u64
+    }
+}
+
+test "single precision pcd keeps seven digits" {
+    provide { std.sys.MemFs } {
+        let c = sample_cloud()
+        write_pcd_single("s.pcd", c)?
+        let back = read_point_cloud("s.pcd")?
+        assert back.len() == c.len()
+        for i in 0u64..c.len() {
+            assert close(c.points[i], back.points[i], 1.0e-6)
+            assert close(c.normals[i], back.normals[i], 1.0e-6)
+        }
+    }
+}

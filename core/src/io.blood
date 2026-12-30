@@ -1,0 +1,102 @@
+namespace redfacet
+
+/// Reads a cloud; the format comes from the extension: `.ply`, `.pcd`, `.xyz`, `.xyzn`, `.xyzrgb`,
+/// `.pts`, or the vertices of a `.obj`, `.stl` or `.off` mesh.
+pub fn read_point_cloud(path: str) -> PointCloud needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let data = std.sys.Fs.read(path)?
+    decode_point_cloud(data.view_of(), extension(path)?)?
+}
+
+/// Reads a mesh from `.ply`, `.obj`, `.stl` or `.off`.
+pub fn read_triangle_mesh(path: str) -> TriangleMesh needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let data = std.sys.Fs.read(path)?
+    decode_triangle_mesh(data.view_of(), extension(path)?)?
+}
+
+/// Writes a cloud to `.ply`, `.pcd`, `.xyz`, `.xyzn`, `.xyzrgb` or `.pts`. PLY and PCD are binary
+/// unless `ascii` is set; the others are always text.
+pub fn write_point_cloud(path: str, c: PointCloud, ascii: bool) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let data = encode_point_cloud(c, extension(path)?, ascii)?
+    std.sys.Fs.write(path, data)?
+}
+
+/// Writes a mesh to `.ply`, `.obj`, `.stl` or `.off`. `ascii` chooses the text form of PLY and STL.
+pub fn write_triangle_mesh(path: str, m: TriangleMesh, ascii: bool) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let data = encode_triangle_mesh(m, extension(path)?, ascii)?
+    std.sys.Fs.write(path, data)?
+}
+
+/// Writes a binary PCD file with 32-bit coordinates, the usual layout of PCL and Open3D: half the
+/// size of what `write_point_cloud` writes, with about seven significant digits.
+pub fn write_pcd_single(path: str, c: PointCloud) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, encode_pcd(c, false, true))?
+}
+
+priv fn extension(path: str) -> str fails { Error } {
+    let parts = path.split(".")
+    let n = parts.len()
+    if n < 2u64 { fail .Unsupported { message: "the file name has no extension: $path" } }
+    std.text.ascii_lower_str(parts[n - 1u64])
+}
+
+pub fn decode_point_cloud(data: [u8], format: str) -> PointCloud fails { Error } {
+    match format {
+        "ply" => {
+            let m = decode_ply(data)?
+            m.to_point_cloud()
+        }
+        "pcd" => decode_pcd(data)?,
+        "xyz" => decode_xyz(data, false, false)?,
+        "xyzn" => decode_xyz(data, true, false)?,
+        "xyzrgb" => decode_xyz(data, false, true)?,
+        "pts" => decode_pts(data)?,
+        "obj" | "stl" | "off" => {
+            let m = decode_triangle_mesh(data, format)?
+            m.to_point_cloud()
+        }
+        _ => fail .Unsupported { message: "unknown point cloud format: $format" },
+    }
+}
+
+pub fn decode_triangle_mesh(data: [u8], format: str) -> TriangleMesh fails { Error } {
+    let mesh = match format {
+        "ply" => decode_ply(data)?,
+        "obj" => decode_obj(data)?,
+        "stl" => decode_stl(data)?,
+        "off" => decode_off(data)?,
+        _ => fail .Unsupported { message: "unknown mesh format: $format" },
+    }
+    mesh.validate()?
+    mesh
+}
+
+pub fn encode_point_cloud(c: PointCloud, format: str, ascii: bool) -> Vec<u8> fails { Error } {
+    match format {
+        "ply" => {
+            let m = TriangleMesh { vertices: c.points.clone(), vertex_normals: c.normals.clone(), vertex_colors: c.colors.clone() }
+            encode_ply(m, ascii)
+        }
+        "pcd" => encode_pcd(c, ascii, false),
+        "xyz" => encode_xyz(c, false, false),
+        "xyzn" => {
+            if !c.has_normals() { fail .InvalidArgument { message: "the cloud has no normals" } }
+            encode_xyz(c, true, false)
+        }
+        "xyzrgb" => {
+            if !c.has_colors() { fail .InvalidArgument { message: "the cloud has no colors" } }
+            encode_xyz(c, false, true)
+        }
+        "pts" => encode_pts(c),
+        _ => fail .Unsupported { message: "cannot write point clouds as $format" },
+    }
+}
+
+pub fn encode_triangle_mesh(m: TriangleMesh, format: str, ascii: bool) -> Vec<u8> fails { Error } {
+    match format {
+        "ply" => encode_ply(m, ascii),
+        "obj" => encode_obj(m),
+        "stl" => encode_stl(m, ascii),
+        "off" => encode_off(m),
+        _ => fail .Unsupported { message: "cannot write meshes as $format" },
+    }
+}

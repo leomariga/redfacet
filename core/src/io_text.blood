@@ -1,0 +1,266 @@
+namespace redfacet
+
+// XYZ, XYZN, XYZRGB, PTS, OFF and OBJ.
+
+fn decode_xyz(data: [u8], with_normals: bool, with_colors: bool) -> PointCloud fails { Error } {
+    let out = PointCloud {}
+    let at = 0u64
+    let line = 1u64
+    while true {
+        skip_blank(data, mut at, mut line)
+        if at >= data.len() { break }
+        let x = number(data, mut at, line)?
+        let y = number(data, mut at, line)?
+        let z = number(data, mut at, line)?
+        out.points.push(vec3(x, y, z))
+        if with_normals || with_colors {
+            let a = number(data, mut at, line)?
+            let b = number(data, mut at, line)?
+            let c = number(data, mut at, line)?
+            if with_normals { out.normals.push(vec3(a, b, c)) } else { out.colors.push(vec3(a, b, c)) }
+        }
+        next_line_start(data, mut at)
+        line += 1u64
+    }
+    out
+}
+
+fn encode_xyz(c: PointCloud, with_normals: bool, with_colors: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(c.len() * 64u64)
+    for i in 0u64..c.len() {
+        let p = c.points[i]
+        out.push_str("${p.x} ${p.y} ${p.z}")
+        if with_normals {
+            let n = c.normals[i]
+            out.push_str(" ${n.x} ${n.y} ${n.z}")
+        }
+        if with_colors {
+            let k = c.colors[i]
+            out.push_str(" ${k.x} ${k.y} ${k.z}")
+        }
+        out.push_byte('\n')
+    }
+    out.into_vec()
+}
+
+// A count line, then `x y z`, `x y z intensity`, `x y z r g b` or `x y z intensity r g b`.
+fn decode_pts(data: [u8]) -> PointCloud fails { Error } {
+    let out = PointCloud {}
+    let at = 0u64
+    let line = 1u64
+    skip_blank(data, mut at, mut line)
+    let total = count_of(integer(data, mut at, line)?, line)?
+    next_line_start(data, mut at)
+    line += 1u64
+    let values: Vec<f64> = []
+    for _ in 0u64..total {
+        skip_blank(data, mut at, mut line)
+        values.clear()
+        while true {
+            let look = at
+            let (a, b) = word(data, mut look)
+            if a == b { break }
+            values.push(number(data, mut at, line)?)
+        }
+        let n = values.len()
+        if n < 3u64 { fail .Parse { line, message: "a point needs x, y and z" } }
+        out.points.push(vec3(values[0u64], values[1u64], values[2u64]))
+        if n >= 6u64 { out.colors.push(vec3(values[n - 3u64] / 255.0, values[n - 2u64] / 255.0, values[n - 1u64] / 255.0)) }
+        next_line_start(data, mut at)
+        line += 1u64
+    }
+    if out.colors.len() != out.points.len() { out.colors.clear() }
+    out
+}
+
+fn encode_pts(c: PointCloud) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(c.len() * 48u64)
+    out.push_str("${c.len()}\n")
+    for i in 0u64..c.len() {
+        let p = c.points[i]
+        out.push_str("${p.x} ${p.y} ${p.z}")
+        if c.has_colors() {
+            let k = c.colors[i]
+            out.push_str(" 0 ${byte_of(k.x)} ${byte_of(k.y)} ${byte_of(k.z)}")
+        }
+        out.push_byte('\n')
+    }
+    out.into_vec()
+}
+
+/// A colour channel from 0..1 as a byte.
+pub fn byte_of(v: f64) -> u8 { (std.f64.clamp(v, 0.0, 1.0) * 255.0 + 0.5).floor().to_u8() }
+
+// Adds a polygon as a fan of triangles.
+fn push_fan(mut triangles: Vec<[u32; 3]>, corners: [u32]) {
+    for i in 2u64..corners.len() { triangles.push([corners[0u64], corners[i - 1u64], corners[i]]) }
+}
+
+fn decode_off(data: [u8]) -> TriangleMesh fails { Error } {
+    let at = 0u64
+    let line = 1u64
+    skip_blank(data, mut at, mut line)
+    let (a, b) = word(data, mut at)
+    if !(b - a >= 3u64 && same(data, (b - 3u64, b), "OFF")) { fail .Parse { line, message: "not an OFF file" } }
+    let colored = b - a == 4u64 && data[a] == 'C'
+    // the counts may follow on the same line
+    let look = at
+    let (c, d) = word(data, mut look)
+    if c == d {
+        next_line_start(data, mut at)
+        line += 1u64
+        skip_blank(data, mut at, mut line)
+    }
+    let vertices = count_of(integer(data, mut at, line)?, line)?
+    let faces = count_of(integer(data, mut at, line)?, line)?
+    next_line_start(data, mut at)
+    line += 1u64
+    let m = TriangleMesh {}
+    for _ in 0u64..vertices {
+        skip_blank(data, mut at, mut line)
+        let x = number(data, mut at, line)?
+        let y = number(data, mut at, line)?
+        let z = number(data, mut at, line)?
+        m.vertices.push(vec3(x, y, z))
+        if colored {
+            let r = number(data, mut at, line)?
+            let g = number(data, mut at, line)?
+            let k = number(data, mut at, line)?
+            m.vertex_colors.push(vec3(r / 255.0, g / 255.0, k / 255.0))
+        }
+        next_line_start(data, mut at)
+        line += 1u64
+    }
+    let corners: Vec<u32> = []
+    for _ in 0u64..faces {
+        skip_blank(data, mut at, mut line)
+        let n = count_of(integer(data, mut at, line)?, line)?
+        corners.clear()
+        for _ in 0u64..n { corners.push(count_of(integer(data, mut at, line)?, line)?.to_u32()) }
+        push_fan(mut m.triangles, corners.view_of())
+        next_line_start(data, mut at)
+        line += 1u64
+    }
+    m
+}
+
+fn encode_off(m: TriangleMesh) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(m.vertices.len() * 48u64 + m.triangles.len() * 24u64)
+    out.push_str("OFF\n${m.vertices.len()} ${m.triangles.len()} 0\n")
+    for p in m.vertices { out.push_str("${p.x} ${p.y} ${p.z}\n") }
+    for t in m.triangles { out.push_str("3 ${t[0]} ${t[1]} ${t[2]}\n") }
+    out.into_vec()
+}
+
+// `v` (with optional colours), `vn` and `f` (with `v`, `v/vt`, `v//vn`, `v/vt/vn` and negative
+// indices). Materials and texture coordinates are ignored.
+fn decode_obj(data: [u8]) -> TriangleMesh fails { Error } {
+    let m = TriangleMesh {}
+    let normals: Vec<math.DVec3> = []
+    let picked: Vec<(u32, u32)> = [] // (vertex, normal) pairs seen in faces
+    let corners: Vec<u32> = []
+    let at = 0u64
+    let line = 1u64
+    while at < data.len() {
+        let tag = word(data, mut at)
+        if same(data, tag, "v") {
+            let x = number(data, mut at, line)?
+            let y = number(data, mut at, line)?
+            let z = number(data, mut at, line)?
+            m.vertices.push(vec3(x, y, z))
+            let look = at
+            let (a, b) = word(data, mut look)
+            if a < b {
+                let r = number(data, mut at, line)?
+                let second = at
+                let (c, d) = word(data, mut second)
+                if c < d { // three more numbers are a colour; one more is the weight `w`
+                    let g = number(data, mut at, line)?
+                    let k = number(data, mut at, line)?
+                    m.vertex_colors.push(vec3(r, g, k))
+                }
+            }
+        } else if same(data, tag, "vn") {
+            let x = number(data, mut at, line)?
+            let y = number(data, mut at, line)?
+            let z = number(data, mut at, line)?
+            normals.push(vec3(x, y, z))
+        } else if same(data, tag, "f") {
+            corners.clear()
+            while true {
+                let (a, b) = word(data, mut at)
+                if a == b { break }
+                let parts = slash_parts(data[a..b], line)?
+                let v = resolve(parts.0, m.vertices.len(), line)?
+                corners.push(v)
+                if parts.1 != 0i64 { picked.push((v, resolve(parts.1, normals.len(), line)?)) }
+            }
+            if corners.len() < 3u64 { fail .Parse { line, message: "a face needs three corners" } }
+            push_fan(mut m.triangles, corners.view_of())
+        }
+        next_line_start(data, mut at)
+        line += 1u64
+    }
+    if m.vertex_colors.len() != m.vertices.len() { m.vertex_colors.clear() }
+    if picked.len() > 0u64 {
+        m.vertex_normals = Vec.filled(m.vertices.len(), vec3(0.0, 0.0, 0.0))
+        for pair in picked { m.vertex_normals[pair.0.to_u64()] = normals[pair.1.to_u64()] }
+    } else if normals.len() == m.vertices.len() {
+        m.vertex_normals = normals.clone()
+    }
+    m
+}
+
+// The vertex and normal numbers of a face corner such as `7/2/9`; 0 when there is no normal.
+priv fn slash_parts(token: [u8], line: u64) -> (i64, i64) fails { Error } {
+    let values: [i64; 3] = [0i64, 0i64, 0i64]
+    let slot = 0u64
+    let sign = 1i64
+    for c in token {
+        if c == '/' {
+            slot += 1u64
+            sign = 1i64
+        } else if c == '-' {
+            sign = -1i64
+        } else if c >= '0' && c <= '9' && slot < 3u64 {
+            let digit = (c - '0').to_i64()
+            if values[slot] > 200000000i64 || values[slot] < -200000000i64 {
+                fail .Parse { line, message: "index out of range" }
+            }
+            values[slot] = values[slot] * 10i64 + sign * digit
+        } else {
+            fail .Parse { line, message: "bad face corner" }
+        }
+    }
+    (values[0u64], values[2u64])
+}
+
+priv fn resolve(index: i64, count: u64, line: u64) -> u32 fails { Error } {
+    let n = count.to_i64()
+    let at = if index > 0i64 { index - 1i64 } else { n + index }
+    if index == 0i64 || at < 0i64 || at >= n { fail .Parse { line, message: "index out of range" } }
+    at.to_u32()
+}
+
+fn encode_obj(m: TriangleMesh) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(m.vertices.len() * 48u64 + m.triangles.len() * 32u64)
+    out.push_str("# redfacet\n")
+    for i in 0u64..m.vertices.len() {
+        let p = m.vertices[i]
+        out.push_str("v ${p.x} ${p.y} ${p.z}")
+        if m.has_vertex_colors() {
+            let k = m.vertex_colors[i]
+            out.push_str(" ${k.x} ${k.y} ${k.z}")
+        }
+        out.push_byte('\n')
+    }
+    let normals = m.has_vertex_normals()
+    if normals { for n in m.vertex_normals { out.push_str("vn ${n.x} ${n.y} ${n.z}\n") } }
+    for t in m.triangles {
+        let a = t[0] + 1u32
+        let b = t[1] + 1u32
+        let c = t[2] + 1u32
+        if normals { out.push_str("f $a//$a $b//$b $c//$c\n") } else { out.push_str("f $a $b $c\n") }
+    }
+    out.into_vec()
+}

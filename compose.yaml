@@ -1,0 +1,13 @@
+services:
+  dev:
+    build: .
+    image: redfacet-dev
+    user: "1000:1000"
+    # xvfb-run hangs when it is the first process of a container
+    init: true
+    volumes:
+      - .:/work
+      - cache:/home/dev/.cache/blood
+
+volumes:
+  cache:

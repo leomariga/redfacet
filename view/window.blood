@@ -1,0 +1,135 @@
+namespace viz
+
+// GLFW key codes.
+const KEY_ESCAPE: i32 = 256
+const KEY_A: i32 = 65
+const KEY_C: i32 = 67
+const KEY_E: i32 = 69
+const KEY_F: i32 = 70
+const KEY_H: i32 = 72
+const KEY_L: i32 = 76
+const KEY_P: i32 = 80
+const KEY_Q: i32 = 81
+const KEY_R: i32 = 82
+const KEY_W: i32 = 87
+const KEY_MINUS: i32 = 45
+const KEY_EQUAL: i32 = 61
+const KEY_KP_SUBTRACT: i32 = 333
+const KEY_KP_ADD: i32 = 334
+
+/// What the keys do in a window.
+pub const HELP: str = "left drag: rotate    right/middle drag or shift+drag: pan    wheel: zoom\nR reset view   L lighting   W wireframe   E edges   F flat shading   A axes\nC colours (own, height, normals)   + - point size   P screenshot   H help   Q or Esc quit"
+
+/// Settings of `draw`.
+pub struct Window {
+    pub title: str = "redfacet"
+    pub width: u32 = 1280
+    pub height: u32 = 800
+    /// Where `P` saves screenshots, numbered from 1.
+    pub screenshot_prefix: str = "redfacet"
+}
+
+/// Opens a window with the geometry and lets the user look around until it is closed.
+pub fn draw(geometries: [Geometry]) needs { Gpu, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError, image.Error } {
+    draw_with(geometries, Style {}, Window {})?
+}
+
+pub fn draw_with(geometries: [Geometry], move style: Style, window: Window) needs { Gpu, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError, image.Error } {
+    open_window(window.title, window.width, window.height, true)?
+    defer Gpu.close()
+    let box = bounds_of(geometries)
+    let origin = box.center()
+    let camera = Camera.fit(box)
+    let shown = style.show_axes
+    let items = upload(with_axes(geometries, shown, box).view_of(), style, origin, box)
+    let shots = 0u32
+    let event: [f64; 3] = [0.0, 0.0, 0.0]
+    let dirty = true
+    let reload = false
+    while true {
+        if reload {
+            items = upload(with_axes(geometries, style.show_axes, box).view_of(), style, origin, box)
+            reload = false
+        }
+        let save = false
+        if dirty {
+            paint(items, camera, style, origin)?
+            Gpu.swap()
+            dirty = false
+        }
+        if Gpu.wait() == 0i32 { break }
+        let quit = false
+        while true {
+            let kind = Gpu.event(mut event)
+            if kind == 0i32 { break }
+            dirty = true
+            if kind == 1i32 {
+                if event[2] > 0.5 { camera.pan(event[0], event[1]) } else { camera.orbit(event[0] * 3.5, event[1] * 3.5) }
+            } else if kind == 2i32 {
+                camera.zoom(event[0])
+            } else if kind == 3i32 {
+                let key = event[0].to_i32()
+                if key == KEY_ESCAPE || key == KEY_Q {
+                    quit = true
+                } else if key == KEY_R {
+                    camera = Camera.fit(box)
+                } else if key == KEY_L {
+                    style.lighting = !style.lighting
+                } else if key == KEY_W {
+                    style.wireframe = !style.wireframe
+                } else if key == KEY_E {
+                    style.show_edges = !style.show_edges
+                    reload = true
+                } else if key == KEY_F {
+                    style.flat_shading = !style.flat_shading
+                    reload = true
+                } else if key == KEY_A {
+                    style.show_axes = !style.show_axes
+                    reload = true
+                } else if key == KEY_C {
+                    style.coloring = match style.coloring {
+                        .Own => .Height,
+                        .Height => .Normals,
+                        .Normals => .Own,
+                    }
+                    reload = true
+                } else if key == KEY_EQUAL || key == KEY_KP_ADD {
+                    style.point_size = std.f64.min(style.point_size + 1.0, 20.0)
+                } else if key == KEY_MINUS || key == KEY_KP_SUBTRACT {
+                    style.point_size = std.f64.max(style.point_size - 1.0, 1.0)
+                } else if key == KEY_H {
+                    std.sys.Stdio.eprintln(HELP)
+                } else if key == KEY_P {
+                    save = true
+                }
+            }
+        }
+        if quit { break }
+        if save {
+            shots += 1u32
+            paint(items, camera, style, origin)?
+            let path = "${window.screenshot_prefix}-$shots.png"
+            save_png(path, read_frame()?)?
+            std.sys.Stdio.eprintln("saved $path")
+        }
+    }
+}
+
+priv fn paint(items: Vec<Item>, camera: Camera, style: Style, origin: math.DVec3) needs { Gpu } fails { Error } {
+    let colors = background(style)
+    if Gpu.begin(0i32, 0i32, colors) != 0i32 { fail .Window { message: "cannot draw" } }
+    let w = Gpu.width()
+    let h = Gpu.height()
+    if w > 0i32 && h > 0i32 { draw_items(items, camera, style, origin, w.to_f64() / h.to_f64(), 1.0) }
+}
+
+// The scene, plus coordinate axes at the world's origin when asked for.
+priv fn with_axes(geometries: [Geometry], show: bool, box: redfacet.Aabb) -> Vec<Geometry> {
+    let out: Vec<Geometry> = []
+    for g in geometries { out.push(g.clone()) }
+    if show {
+        let size = std.f64.max(box.max_extent() * 0.25, 1.0e-6)
+        out.push(.Mesh(redfacet.TriangleMesh.coordinate_frame(size, redfacet.vec3(0.0, 0.0, 0.0))))
+    }
+    out
+}

@@ -1,0 +1,63 @@
+namespace viz
+
+/// Why a window could not be created or drawn.
+pub enum Error {
+    Window { message: str }
+}
+
+fn open_window(title: str, width: u32, height: u32, visible: bool) needs { Gpu } fails { Error } {
+    let status = Gpu.open(std.bytes.of_str(title).view_of(), width.to_i32(), height.to_i32(), if visible { 1i32 } else { 0i32 })
+    if status != 0i32 {
+        let message = match status {
+            -1i32 => "no display: run under a desktop session, or with xvfb-run for off-screen rendering",
+            -2i32 => "OpenGL 3.3 is not available",
+            -4i32 => "a window is already open",
+            _ => "the graphics driver rejected the shaders",
+        }
+        fail .Window { message }
+    }
+}
+
+fn read_frame() -> image.Image needs { Gpu } fails { Error } {
+    let w = Gpu.width().to_u32()
+    let h = Gpu.height().to_u32()
+    let pixels: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    if Gpu.read(mut pixels.items.slice_mut(0u64, pixels.len())) != 0i32 { fail .Window { message: "could not read the frame" } }
+    image.Image { w, h, pixels }
+}
+
+/// An off-screen scene: upload once, then render it from as many cameras as needed.
+pub struct Renderer {
+    pub width: u32
+    pub height: u32
+    priv items: Vec<Item>
+    priv origin: math.DVec3
+    priv box: redfacet.Aabb
+    priv style: Style
+}
+
+/// Creates a hidden window and uploads the geometry. Close it with `close` before opening another.
+pub fn Renderer.open(width: u32, height: u32, geometries: [Geometry], move style: Style) -> Renderer needs { Gpu } fails { Error } {
+    open_window("redfacet", 64u32, 64u32, false)?
+    let box = bounds_of(geometries)
+    let origin = box.center()
+    let items = upload(geometries, style, origin, box)
+    Renderer { width, height, items, origin, box, style }
+}
+
+/// A camera that sees everything in the scene.
+pub fn Renderer.camera(r: Renderer) -> Camera { Camera.fit(r.box) }
+
+pub fn Renderer.render(r: Renderer, camera: Camera) -> image.Image needs { Gpu } fails { Error } {
+    let colors = background(r.style)
+    if Gpu.begin(r.width.to_i32(), r.height.to_i32(), colors) != 0i32 { fail .Window { message: "cannot create a frame of that size" } }
+    draw_items(r.items, camera, r.style, r.origin, r.width.to_f64() / r.height.to_f64(), 1.0)
+    read_frame()?
+}
+
+pub fn Renderer.close(r: Renderer) needs { Gpu } { Gpu.close() }
+
+/// Writes an image as PNG.
+pub fn save_png(path: str, picture: image.Image) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    std.sys.Fs.write(path, image.png.encode(picture)?)?
+}

@@ -1,0 +1,48 @@
+namespace redfacet
+
+priv fn brute(points: [math.DVec3], q: math.DVec3) -> Vec<Neighbor> {
+    let all: Vec<Neighbor> = []
+    for i in 0u64..points.len() { all.push(Neighbor { index: i.to_u32(), distance_sq: points[i].distance_sq(q) }) }
+    all.sort_by({ (a: Neighbor, b: Neighbor) -> std.Ordering => if a.distance_sq < b.distance_sq { .Less } else if a.distance_sq > b.distance_sq { .Greater } else { a.index.cmp(b.index) } })
+    all
+}
+
+test "knn, radius and hybrid agree with a full search" {
+    let points = random_points(2000u64, 1u64)
+    // many equal coordinates, which a careless partition handles badly
+    for i in 0u64..400u64 { points.push(vec3(0.5, 0.5, i.to_f64() * 0.001)) }
+    let tree = KdTree.new(points.view_of())
+    let queries = random_points(60u64, 2u64)
+    queries.push(vec3(0.5, 0.5, 0.2))
+    queries.push(vec3(5.0, -3.0, 9.0))
+    for q in queries {
+        let want = brute(points.view_of(), q)
+        let got = tree.knn(q, 20u64)
+        assert got.len() == 20u64
+        for i in 0u64..20u64 { assert got[i].distance_sq == want[i].distance_sq }
+        let within = tree.radius(q, 0.15)
+        let expected = 0u64
+        for n in want { if n.distance_sq <= 0.15 * 0.15 { expected += 1u64 } }
+        assert within.len() == expected
+        let capped = tree.hybrid(q, 0.15, 5u64)
+        assert capped.len() == std.num.min(expected, 5u64)
+        for i in 0u64..capped.len() { assert capped[i].distance_sq == want[i].distance_sq }
+    }
+}
+
+test "empty and tiny trees" {
+    let none: Vec<math.DVec3> = []
+    let tree = KdTree.new(none.view_of())
+    assert tree.knn(vec3(0.0, 0.0, 0.0), 3u64).len() == 0u64
+    assert tree.radius(vec3(0.0, 0.0, 0.0), 1.0).len() == 0u64
+    let one: Vec<math.DVec3> = [vec3(1.0, 2.0, 3.0)]
+    let single = KdTree.new(one.view_of())
+    assert single.knn(vec3(0.0, 0.0, 0.0), 3u64).len() == 1u64
+}
+
+test "thousands of copies of one point" {
+    let same: Vec<math.DVec3> = Vec.filled(5000u64, vec3(1.0, 1.0, 1.0))
+    let tree = KdTree.new(same.view_of())
+    assert tree.knn(vec3(1.0, 1.0, 1.0), 7u64).len() == 7u64
+    assert tree.radius(vec3(1.0, 1.0, 1.0), 0.1).len() == 5000u64
+}

@@ -1,0 +1,188 @@
+namespace redfacet
+
+/// A filtered cloud and the indices (into the input) of the points it kept.
+pub struct Filtered {
+    pub cloud: PointCloud
+    pub indices: Vec<u32>
+}
+
+/// Removes points whose mean distance to their `neighbors` nearest points (themselves included) is
+/// more than `std_ratio` standard deviations above the average of the cloud.
+pub fn PointCloud.remove_statistical_outlier(c: PointCloud, neighbors: u64, std_ratio: f64) -> Filtered needs { std.tasks.Tasks } fails { Error } {
+    if neighbors == 0u64 || !(std_ratio > 0.0) { fail .InvalidArgument { message: "neighbors and std_ratio must be positive" } }
+    let tree = KdTree.new(c.points.view_of())
+    let n = c.len()
+    let ordered: Vec<f64> = Vec.filled(n, 0.0)
+    std.tasks.par_for_chunks_mut(mut ordered.items.slice_mut(0u64, n), 256u64, { (chunk: u64, mut part: [f64]) -> () =>
+        let near: Vec<Neighbor> = []
+        for k in 0u64..part.len() {
+            tree.knn_into(c.points[tree.order_at(chunk * 256u64 + k)], neighbors, mut near)
+            let sum = 0.0
+            for nb in near { sum += nb.distance_sq.sqrt() }
+            part[k] = if near.len() > 0u64 { sum / near.len().to_f64() } else { -1.0 }
+        }
+    })
+    let mean_distance: Vec<f64> = Vec.filled(n, 0.0)
+    for k in 0u64..n { mean_distance[tree.order_at(k)] = ordered[k] }
+    let valid = 0u64
+    let total = 0.0
+    for d in mean_distance {
+        if d >= 0.0 {
+            valid += 1u64
+            total += d
+        }
+    }
+    let keep: Vec<u32> = []
+    if valid > 0u64 {
+        let average = total / valid.to_f64()
+        let squares = 0.0
+        for d in mean_distance {
+            if d >= 0.0 { squares += (d - average) * (d - average) }
+        }
+        let deviation = if valid > 1u64 { (squares / (valid - 1u64).to_f64()).sqrt() } else { 0.0 }
+        let limit = average + std_ratio * deviation
+        for i in 0u64..n {
+            if mean_distance[i] > 0.0 && mean_distance[i] < limit { keep.push(i.to_u32()) }
+        }
+    }
+    let cloud = c.select_by_index(keep.view_of(), false)
+    Filtered { cloud, indices: keep }
+}
+
+/// Removes points with no more than `min_points` points (themselves included) within `radius`.
+pub fn PointCloud.remove_radius_outlier(c: PointCloud, min_points: u64, radius: f64) -> Filtered needs { std.tasks.Tasks } fails { Error } {
+    if min_points == 0u64 || !(radius > 0.0) { fail .InvalidArgument { message: "min_points and radius must be positive" } }
+    let tree = KdTree.new(c.points.view_of())
+    let n = c.len()
+    let inside: Vec<bool> = Vec.filled(n, false)
+    std.tasks.par_for_chunks_mut(mut inside.items.slice_mut(0u64, n), 256u64, { (chunk: u64, mut part: [bool]) -> () =>
+        let near: Vec<Neighbor> = []
+        for k in 0u64..part.len() {
+            // one more than required is enough to decide
+            tree.hybrid_into(c.points[tree.order_at(chunk * 256u64 + k)], radius, min_points + 1u64, mut near)
+            part[k] = near.len() > min_points
+        }
+    })
+    let flags: Vec<bool> = Vec.filled(n, false)
+    for k in 0u64..n { flags[tree.order_at(k)] = inside[k] }
+    let keep: Vec<u32> = []
+    for i in 0u64..n {
+        if flags[i] { keep.push(i.to_u32()) }
+    }
+    let cloud = c.select_by_index(keep.view_of(), false)
+    Filtered { cloud, indices: keep }
+}
+
+/// DBSCAN clustering. Returns a label per point: 0, 1, 2… for clusters, -1 for noise. A point is a
+/// core of a cluster if at least `min_points` points (itself included) lie within `eps`.
+pub fn PointCloud.cluster_dbscan(c: PointCloud, eps: f64, min_points: u64) -> Vec<i32> fails { Error } {
+    if !(eps > 0.0) { fail .InvalidArgument { message: "eps must be positive" } }
+    let tree = KdTree.new(c.points.view_of())
+    let n = c.len()
+    let UNSEEN = -2i32
+    let labels: Vec<i32> = Vec.filled(n, UNSEEN)
+    let next = 0i32
+    let near: Vec<Neighbor> = []
+    let queue: Vec<u32> = []
+    for i in 0u64..n {
+        if labels[i] != UNSEEN { continue }
+        tree.radius_into(c.points[i], eps, mut near)
+        if near.len() < min_points {
+            labels[i] = -1i32
+            continue
+        }
+        labels[i] = next
+        queue.clear()
+        for nb in near { queue.push(nb.index) }
+        let head = 0u64
+        while head < queue.len() {
+            let j = queue[head].to_u64()
+            head += 1u64
+            if labels[j] == -1i32 { labels[j] = next } // a border point
+            if labels[j] != UNSEEN { continue }
+            labels[j] = next
+            tree.radius_into(c.points[j], eps, mut near)
+            if near.len() >= min_points {
+                for nb in near {
+                    if labels[nb.index.to_u64()] < 0i32 { queue.push(nb.index) }
+                }
+            }
+        }
+        next += 1i32
+    }
+    labels
+}
+
+/// A plane `a x + b y + c z + d = 0` with a unit normal, and the points that lie on it.
+pub struct Plane {
+    pub a: f64
+    pub b: f64
+    pub c: f64
+    pub d: f64
+    pub inliers: Vec<u32>
+}
+
+/// RANSAC: finds the plane with the most points within `distance_threshold`, then refits it to them.
+/// Stops early once another sample is unlikely (`probability`) to do better. Same `seed`, same result.
+pub fn PointCloud.segment_plane(c: PointCloud, distance_threshold: f64, iterations: u64, probability: f64, seed: u64) -> Plane fails { Error } {
+    let n = c.len()
+    if n < 3u64 { fail .InvalidArgument { message: "a plane needs at least three points" } }
+    if !(distance_threshold > 0.0) || !(probability > 0.0 && probability <= 1.0) {
+        fail .InvalidArgument { message: "distance_threshold must be positive and probability in (0, 1]" }
+    }
+    let rng = Rng.new(seed)
+    let best_count = 0u64
+    let best_error = 1.0e300
+    let best_normal = vec3(0.0, 0.0, 1.0)
+    let best_d = 0.0
+    let needed = iterations
+    let done = 0u64
+    while done < needed {
+        done += 1u64
+        let i = rng.below(n)
+        let j = rng.below(n)
+        let k = rng.below(n)
+        if i == j || j == k || i == k { continue }
+        let normal = face_normal(c.points[i], c.points[j], c.points[k])
+        if normal.length_sq() == 0.0 { continue }
+        let d = -normal.dot(c.points[i])
+        let count = 0u64
+        let error = 0.0
+        for p in c.points {
+            let off = (normal.dot(p) + d).abs()
+            if off <= distance_threshold {
+                count += 1u64
+                error += off * off
+            }
+        }
+        if count > best_count || (count == best_count && error < best_error) {
+            best_count = count
+            best_error = error
+            best_normal = normal
+            best_d = d
+            let ratio = count.to_f64() / n.to_f64()
+            if probability < 1.0 && ratio > 0.0 {
+                let miss = 1.0 - ratio * ratio * ratio
+                if miss <= 0.0 { break }
+                let estimate = (std.f64.ln(1.0 - probability) / std.f64.ln(miss)).ceil()
+                if estimate < needed.to_f64() { needed = estimate.to_u64() }
+            }
+        }
+    }
+    if best_count == 0u64 { fail .InvalidArgument { message: "no plane found; the points may be collinear" } }
+    let on: Vec<Neighbor> = []
+    let inliers: Vec<u32> = []
+    for i in 0u64..n {
+        if (best_normal.dot(c.points[i]) + best_d).abs() <= distance_threshold {
+            inliers.push(i.to_u32())
+            on.push(Neighbor { index: i.to_u32(), distance_sq: 0.0 })
+        }
+    }
+    // least squares over all the inliers
+    let fit = covariance_of(c.points.view_of(), on.view_of()).eigen().v0
+    if fit.dot(best_normal) < 0.0 { fit = fit.neg() }
+    let sum = vec3(0.0, 0.0, 0.0)
+    for i in inliers { sum = sum.add(c.points[i.to_u64()]) }
+    let centroid = sum.scale(1.0 / inliers.len().to_f64())
+    Plane { a: fit.x, b: fit.y, c: fit.z, d: -fit.dot(centroid), inliers }
+}

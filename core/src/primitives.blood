@@ -1,0 +1,247 @@
+namespace redfacet
+
+// Ready-made shapes. Vertex and triangle layouts follow Open3D, so that results can be compared
+// one to one.
+
+pub fn TriangleMesh.tetrahedron(radius: f64) -> TriangleMesh {
+    let a = (8.0 / 9.0f64).sqrt()
+    let b = (2.0 / 9.0f64).sqrt()
+    let c = (2.0 / 3.0f64).sqrt()
+    let third = 1.0 / 3.0
+    let m = TriangleMesh {
+        vertices: [vec3(a, 0.0, -third), vec3(-b, c, -third), vec3(-b, -c, -third), vec3(0.0, 0.0, 1.0)],
+        triangles: [[0u32, 2u32, 1u32], [0u32, 3u32, 2u32], [0u32, 1u32, 3u32], [1u32, 2u32, 3u32]],
+    }
+    m.scale(radius, vec3(0.0, 0.0, 0.0))
+    m
+}
+
+pub fn TriangleMesh.octahedron(radius: f64) -> TriangleMesh {
+    let r = radius
+    TriangleMesh {
+        vertices: [vec3(r, 0.0, 0.0), vec3(0.0, r, 0.0), vec3(0.0, 0.0, r), vec3(-r, 0.0, 0.0), vec3(0.0, -r, 0.0), vec3(0.0, 0.0, -r)],
+        triangles: [
+            [0u32, 1u32, 2u32], [1u32, 3u32, 2u32], [3u32, 4u32, 2u32], [4u32, 0u32, 2u32],
+            [0u32, 5u32, 1u32], [1u32, 5u32, 3u32], [3u32, 5u32, 4u32], [4u32, 5u32, 0u32],
+        ],
+    }
+}
+
+/// An icosahedron with vertices at distance `radius * 1.902` from the centre, as in Open3D.
+pub fn TriangleMesh.icosahedron(radius: f64) -> TriangleMesh {
+    let p = (1.0 + 5.0f64.sqrt()) / 2.0
+    let m = TriangleMesh {
+        vertices: [
+            vec3(-1.0, 0.0, p), vec3(1.0, 0.0, p), vec3(1.0, 0.0, -p), vec3(-1.0, 0.0, -p),
+            vec3(0.0, -p, 1.0), vec3(0.0, p, 1.0), vec3(0.0, p, -1.0), vec3(0.0, -p, -1.0),
+            vec3(-p, -1.0, 0.0), vec3(p, -1.0, 0.0), vec3(p, 1.0, 0.0), vec3(-p, 1.0, 0.0),
+        ],
+        triangles: [
+            [0u32, 4u32, 1u32], [0u32, 1u32, 5u32], [1u32, 4u32, 9u32], [1u32, 9u32, 10u32],
+            [1u32, 10u32, 5u32], [0u32, 8u32, 4u32], [0u32, 11u32, 8u32], [0u32, 5u32, 11u32],
+            [5u32, 6u32, 11u32], [5u32, 10u32, 6u32], [4u32, 8u32, 7u32], [4u32, 7u32, 9u32],
+            [3u32, 6u32, 2u32], [3u32, 2u32, 7u32], [2u32, 6u32, 10u32], [2u32, 10u32, 9u32],
+            [2u32, 9u32, 7u32], [3u32, 11u32, 6u32], [3u32, 8u32, 11u32], [3u32, 7u32, 8u32],
+        ],
+    }
+    m.scale(radius, vec3(0.0, 0.0, 0.0))
+    m
+}
+
+/// A box with one corner at the origin and the opposite one at `(width, height, depth)`.
+pub fn TriangleMesh.box(width: f64, height: f64, depth: f64) -> TriangleMesh {
+    let w = width
+    let h = height
+    let d = depth
+    TriangleMesh {
+        vertices: [
+            vec3(0.0, 0.0, 0.0), vec3(w, 0.0, 0.0), vec3(0.0, 0.0, d), vec3(w, 0.0, d),
+            vec3(0.0, h, 0.0), vec3(w, h, 0.0), vec3(0.0, h, d), vec3(w, h, d),
+        ],
+        triangles: [
+            [4u32, 7u32, 5u32], [4u32, 6u32, 7u32], [0u32, 2u32, 4u32], [2u32, 6u32, 4u32],
+            [0u32, 1u32, 2u32], [1u32, 3u32, 2u32], [1u32, 5u32, 7u32], [1u32, 7u32, 3u32],
+            [2u32, 3u32, 7u32], [2u32, 7u32, 6u32], [0u32, 4u32, 1u32], [1u32, 4u32, 5u32],
+        ],
+    }
+}
+
+// Joins two rings of `count` vertices with a band of triangles.
+priv fn band(mut t: Vec<[u32; 3]>, upper: u64, lower: u64, count: u64) {
+    for j in 0u64..count {
+        let j1 = (j + 1u64) % count
+        t.push([(lower + j).to_u32(), (upper + j1).to_u32(), (upper + j).to_u32()])
+        t.push([(lower + j).to_u32(), (lower + j1).to_u32(), (upper + j1).to_u32()])
+    }
+}
+
+/// A UV sphere around the origin; `resolution` is the number of latitude bands.
+pub fn TriangleMesh.sphere(radius: f64, resolution: u64) -> TriangleMesh {
+    let res = std.num.max(resolution, 2u64)
+    let around = 2u64 * res
+    let m = TriangleMesh { vertices: [vec3(0.0, 0.0, radius), vec3(0.0, 0.0, -radius)] }
+    let step = std.f64.PI / res.to_f64()
+    for i in 1u64..res {
+        let alpha = step * i.to_f64()
+        for j in 0u64..around {
+            let theta = step * j.to_f64()
+            m.vertices.push(vec3(alpha.sin() * theta.cos(), alpha.sin() * theta.sin(), alpha.cos()).scale(radius))
+        }
+    }
+    let last = 2u64 + around * (res - 2u64)
+    for j in 0u64..around {
+        let j1 = (j + 1u64) % around
+        m.triangles.push([0u32, (2u64 + j).to_u32(), (2u64 + j1).to_u32()])
+        m.triangles.push([1u32, (last + j1).to_u32(), (last + j).to_u32()])
+    }
+    for i in 1u64..res - 1u64 {
+        let upper = 2u64 + around * (i - 1u64)
+        band(mut m.triangles, upper, upper + around, around)
+    }
+    m
+}
+
+fn ring_point(radius: f64, j: u64, count: u64, z: f64) -> math.DVec3 {
+    let theta = 2.0 * std.f64.PI * j.to_f64() / count.to_f64()
+    vec3(theta.cos() * radius, theta.sin() * radius, z)
+}
+
+/// A closed cylinder along z, centred on the origin, `resolution` points around and `split` bands.
+pub fn TriangleMesh.cylinder(radius: f64, height: f64, resolution: u64, split: u64) -> TriangleMesh {
+    let res = std.num.max(resolution, 3u64)
+    let bands = std.num.max(split, 1u64)
+    let m = TriangleMesh { vertices: [vec3(0.0, 0.0, height * 0.5), vec3(0.0, 0.0, -height * 0.5)] }
+    for i in 0u64..bands + 1u64 {
+        let z = height * 0.5 - height / bands.to_f64() * i.to_f64()
+        for j in 0u64..res { m.vertices.push(ring_point(radius, j, res, z)) }
+    }
+    let last = 2u64 + res * bands
+    for j in 0u64..res {
+        let j1 = (j + 1u64) % res
+        m.triangles.push([0u32, (2u64 + j).to_u32(), (2u64 + j1).to_u32()])
+        m.triangles.push([1u32, (last + j1).to_u32(), (last + j).to_u32()])
+    }
+    for i in 0u64..bands {
+        let upper = 2u64 + res * i
+        band(mut m.triangles, upper, upper + res, res)
+    }
+    m
+}
+
+/// A closed cone with its base on the xy plane and its tip at `(0, 0, height)`.
+pub fn TriangleMesh.cone(radius: f64, height: f64, resolution: u64, split: u64) -> TriangleMesh {
+    let res = std.num.max(resolution, 3u64)
+    let bands = std.num.max(split, 1u64)
+    let m = TriangleMesh { vertices: [vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, height)] }
+    for i in 0u64..bands {
+        let r = radius / bands.to_f64() * (bands - i).to_f64()
+        let z = height / bands.to_f64() * i.to_f64()
+        for j in 0u64..res { m.vertices.push(ring_point(r, j, res, z)) }
+    }
+    let top = 2u64 + res * (bands - 1u64)
+    for j in 0u64..res {
+        let j1 = (j + 1u64) % res
+        m.triangles.push([0u32, (2u64 + j1).to_u32(), (2u64 + j).to_u32()])
+        m.triangles.push([1u32, (top + j).to_u32(), (top + j1).to_u32()])
+    }
+    for i in 0u64..bands - 1u64 {
+        let lower = 2u64 + res * i
+        let upper = lower + res
+        for j in 0u64..res {
+            let j1 = (j + 1u64) % res
+            m.triangles.push([(upper + j1).to_u32(), (lower + j).to_u32(), (lower + j1).to_u32()])
+            m.triangles.push([(upper + j1).to_u32(), (upper + j).to_u32(), (lower + j).to_u32()])
+        }
+    }
+    m
+}
+
+/// A torus around the z axis.
+pub fn TriangleMesh.torus(torus_radius: f64, tube_radius: f64, radial_resolution: u64, tubular_resolution: u64) -> TriangleMesh {
+    let around = std.num.max(radial_resolution, 3u64)
+    let tube = std.num.max(tubular_resolution, 3u64)
+    let m = TriangleMesh {}
+    for u in 0u64..around {
+        let w = ring_point(1.0, u, around, 0.0)
+        for v in 0u64..tube {
+            let angle = 2.0 * std.f64.PI * v.to_f64() / tube.to_f64()
+            m.vertices.push(w.scale(torus_radius + tube_radius * angle.cos()).add(vec3(0.0, 0.0, tube_radius * angle.sin())))
+        }
+    }
+    for u in 0u64..around {
+        let next = (u + 1u64) % around
+        for v in 0u64..tube {
+            let v1 = (v + 1u64) % tube
+            let a = (u * tube + v).to_u32()
+            let b = (next * tube + v).to_u32()
+            let c = (next * tube + v1).to_u32()
+            let d = (u * tube + v1).to_u32()
+            m.triangles.push([b, c, a])
+            m.triangles.push([a, c, d])
+        }
+    }
+    m
+}
+
+/// An arrow along z, starting at the origin: a cylinder with a cone on top.
+pub fn TriangleMesh.arrow(cylinder_radius: f64, cone_radius: f64, cylinder_height: f64, cone_height: f64, resolution: u64) -> TriangleMesh {
+    let shaft = TriangleMesh.cylinder(cylinder_radius, cylinder_height, resolution, 4u64)
+    shaft.translate(vec3(0.0, 0.0, cylinder_height * 0.5))
+    let head = TriangleMesh.cone(cone_radius, cone_height, resolution, 1u64)
+    head.translate(vec3(0.0, 0.0, cylinder_height))
+    shaft.merge(head)
+    shaft
+}
+
+/// Red, green and blue arrows along x, y and z, with a grey ball at `origin`.
+pub fn TriangleMesh.coordinate_frame(size: f64, origin: math.DVec3) -> TriangleMesh {
+    let frame = TriangleMesh.sphere(0.06 * size, 20u64)
+    frame.compute_vertex_normals()
+    frame.paint_uniform_color(vec3(0.5, 0.5, 0.5))
+    for axis in 0u64..3u64 {
+        let arrow = TriangleMesh.arrow(0.035 * size, 0.06 * size, 0.8 * size, 0.2 * size, 20u64)
+        // turn the z axis of the arrow into x or y by rotating the coordinates, which keeps the
+        // triangles facing outwards
+        for p in mut arrow.vertices {
+            let q = p
+            p = if axis == 0u64 { vec3(q.z, q.x, q.y) } else if axis == 1u64 { vec3(q.y, q.z, q.x) } else { q }
+        }
+        arrow.compute_vertex_normals()
+        arrow.paint_uniform_color(if axis == 0u64 { vec3(1.0, 0.0, 0.0) } else if axis == 1u64 { vec3(0.0, 1.0, 0.0) } else { vec3(0.0, 0.0, 1.0) })
+        frame.merge(arrow)
+    }
+    frame.translate(origin)
+    frame
+}
+
+/// A Möbius strip: a surface with one side.
+pub fn TriangleMesh.mobius(length_split: u64, width_split: u64, radius: f64, width: f64) -> TriangleMesh {
+    let around = std.num.max(length_split, 3u64)
+    let across = std.num.max(width_split, 2u64)
+    let m = TriangleMesh {}
+    for u in 0u64..around {
+        let angle = 2.0 * std.f64.PI * u.to_f64() / around.to_f64()
+        let half = angle * 0.5
+        for v in 0u64..across {
+            let off = -width / 2.0 + width / (across - 1u64).to_f64() * v.to_f64()
+            let r = radius + half.cos() * off
+            m.vertices.push(vec3(r * angle.cos(), r * angle.sin(), half.sin() * off))
+        }
+    }
+    for u in 0u64..around {
+        for v in 0u64..across - 1u64 {
+            let a = strip_vertex(u, v, around, across)
+            let b = strip_vertex(u, v + 1u64, around, across)
+            let c = strip_vertex(u + 1u64, v, around, across)
+            let d = strip_vertex(u + 1u64, v + 1u64, around, across)
+            m.triangles.push([a, d, b])
+            m.triangles.push([a, c, d])
+        }
+    }
+    m
+}
+
+// Past the seam the Möbius strip comes back upside down.
+priv fn strip_vertex(u: u64, v: u64, around: u64, across: u64) -> u32 {
+    if u == around { (across - 1u64 - v).to_u32() } else { (u * across + v).to_u32() }
+}

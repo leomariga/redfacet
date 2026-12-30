@@ -1,0 +1,25 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      # the container runs as uid 1000, which is not the runner's user
+      - run: chmod -R a+rwX .
+      - run: make build-image
+      - run: make check
+      - run: make test
+      # renders every picture, which exercises the viewer and OpenGL off screen
+      - run: make media

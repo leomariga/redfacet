@@ -1,0 +1,17 @@
+/// The interactive 3D viewer and off-screen renderer of redfacet (OpenGL 3.3 through GLFW).
+Package {
+    name: "viz"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs, .Stdio, .Scheduler]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "redfacet", caps: [.Fs, .Scheduler] },
+        Dep { name: "math", source: .Blood },
+        Dep { name: "image", source: .Blood },
+    ]
+    ffi: Ffi {
+        symbols: ["rf_*"]
+        linux: Link { c_sources: ["shim.c"], libs: ["glfw", "GL"] }
+    }
+}

@@ -1,0 +1,47 @@
+namespace examples.quickstart
+
+/// The program shown in the README: `blood run examples.quickstart.main -- scan.ply`.
+/// Without a file it uses a simulated scan.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { viz.Gpu, std.sys.Host, std.tasks.PoolTasks } {
+        let status = try {
+            run()?
+            0u8
+        } catch {
+            redfacet.Error.Parse { line, message } => { std.sys.Stdio.eprintln("line $line: $message"); 1u8 }
+            redfacet.Error.InvalidArgument { message } => { std.sys.Stdio.eprintln(message); 1u8 }
+            redfacet.Error.Unsupported { message } => { std.sys.Stdio.eprintln(message); 1u8 }
+            viz.Error.Window { message } => { std.sys.Stdio.eprintln(message); 1u8 }
+            _ => { std.sys.Stdio.eprintln("could not read the file"); 1u8 }
+        }
+        status
+    }
+}
+
+priv fn run() needs { viz.Gpu, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, redfacet.Error, viz.Error, image.Error } {
+    let args = std.os.args()
+    let cloud = if args.len() > 1u64 {
+        redfacet.read_point_cloud(args[1u64])?
+    } else {
+        examples.tabletop_scan(1u64)?
+    }
+
+    // thin it out, estimate normals
+    let small = cloud.voxel_down_sample(0.02)?
+    small.estimate_normals(.Hybrid { radius: 0.1, max_nn: 30u64 })
+
+    // take the biggest plane (a floor, a table) away
+    let plane = small.segment_plane(0.02, 1000u64, 0.999, 1u64)?
+    let floor = small.select_by_index(plane.inliers.view_of(), false)
+    let objects = small.select_by_index(plane.inliers.view_of(), true)
+    floor.paint_uniform_color(redfacet.vec3(0.3, 0.32, 0.4))
+
+    // group what is left and give each group a colour
+    let labels = objects.cluster_dbscan(0.12, 10u64)?
+    objects.colors = Vec.filled(objects.len(), redfacet.vec3(0.5, 0.5, 0.5))
+    for i in 0u64..objects.len() {
+        if labels[i] >= 0i32 { objects.colors[i] = examples.label_color(labels[i].to_u64()) }
+    }
+
+    viz.draw([.Cloud(floor), .Cloud(objects)])?
+}

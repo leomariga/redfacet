@@ -1,0 +1,256 @@
+namespace redfacet
+
+/// What the library refuses to do, and why.
+@derive(Show)
+pub enum Error {
+    /// An argument outside what the function accepts.
+    InvalidArgument { message: str }
+    /// A file that does not follow its format. `line` is 0 for binary parts.
+    Parse { line: u64, message: str }
+    /// A format or feature that redfacet does not handle.
+    Unsupported { message: str }
+}
+
+/// A point, direction or colour (red, green and blue from 0 to 1) in `f64`.
+pub fn vec3(x: f64, y: f64, z: f64) -> math.DVec3 { math.DVec3 { x, y, z } }
+
+/// Points, each with an optional normal and colour. `normals` and `colors` are either empty or as
+/// long as `points`.
+pub struct PointCloud {
+    pub points: Vec<math.DVec3> = []
+    pub normals: Vec<math.DVec3> = []
+    pub colors: Vec<math.DVec3> = []
+}
+
+pub fn PointCloud.new() -> PointCloud { PointCloud {} }
+
+pub fn PointCloud.from_points(move points: Vec<math.DVec3>) -> PointCloud { PointCloud { points } }
+
+pub fn PointCloud.len(c: PointCloud) -> u64 { c.points.len() }
+
+pub fn PointCloud.is_empty(c: PointCloud) -> bool { c.points.len() == 0u64 }
+
+pub fn PointCloud.has_normals(c: PointCloud) -> bool {
+    c.points.len() > 0u64 && c.normals.len() == c.points.len()
+}
+
+pub fn PointCloud.has_colors(c: PointCloud) -> bool {
+    c.points.len() > 0u64 && c.colors.len() == c.points.len()
+}
+
+/// The points at `indices`, in that order, with their normals and colours. With `invert`, the points
+/// that are not listed, in their original order.
+pub fn PointCloud.select_by_index(c: PointCloud, indices: [u32], invert: bool) -> PointCloud {
+    let out = PointCloud {}
+    if invert {
+        let drop: Vec<bool> = Vec.filled(c.len(), false)
+        for i in indices { drop[i.to_u64()] = true }
+        for i in 0u64..c.len() {
+            if !drop[i] { out.push_from(c, i) }
+        }
+    } else {
+        for i in indices { out.push_from(c, i.to_u64()) }
+    }
+    out
+}
+
+priv fn PointCloud.push_from(mut out: PointCloud, c: PointCloud, i: u64) {
+    out.points.push(c.points[i])
+    if c.has_normals() { out.normals.push(c.normals[i]) }
+    if c.has_colors() { out.colors.push(c.colors[i]) }
+}
+
+/// Appends another cloud. Normals and colours survive only if both sides have them.
+pub fn PointCloud.merge(mut c: PointCloud, other: PointCloud) {
+    let empty = c.is_empty()
+    let normals = other.has_normals() && (empty || c.has_normals())
+    let colors = other.has_colors() && (empty || c.has_colors())
+    for p in other.points { c.points.push(p) }
+    if normals { for n in other.normals { c.normals.push(n) } } else { c.normals.clear() }
+    if colors { for k in other.colors { c.colors.push(k) } } else { c.colors.clear() }
+}
+
+/// Gives every point the same colour.
+pub fn PointCloud.paint_uniform_color(mut c: PointCloud, color: math.DVec3) {
+    c.colors = Vec.filled(c.len(), color)
+}
+
+/// Colours the points along one axis (0 = x, 1 = y, 2 = z), from blue through green to red.
+pub fn PointCloud.paint_by_axis(mut c: PointCloud, axis: u8) {
+    let lo = 1.0e300
+    let hi = -1.0e300
+    for p in c.points {
+        let v = component(p, axis)
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    let span = if hi > lo { hi - lo } else { 1.0 }
+    let colors: Vec<math.DVec3> = Vec.with_capacity<math.DVec3>(c.len())
+    for p in c.points { colors.push(colormap((component(p, axis) - lo) / span)) }
+    c.colors = colors
+}
+
+/// A perceptual rainbow (Google's Turbo, polynomial fit) for `t` from 0 to 1.
+pub fn colormap(t: f64) -> math.DVec3 {
+    let x = std.f64.clamp(t, 0.0, 1.0)
+    let r = 0.13572138 + x * (4.61539260 + x * (-42.66032258 + x * (132.13108234 + x * (-152.94239396 + x * 59.28637943))))
+    let g = 0.09140261 + x * (2.19418839 + x * (4.84296658 + x * (-14.18503333 + x * (4.27729857 + x * 2.82956604))))
+    let b = 0.10667330 + x * (12.64194608 + x * (-60.58204836 + x * (110.36276771 + x * (-89.90310912 + x * 27.34824973))))
+    vec3(std.f64.clamp(r, 0.0, 1.0), std.f64.clamp(g, 0.0, 1.0), std.f64.clamp(b, 0.0, 1.0))
+}
+
+pub fn component(p: math.DVec3, axis: u8) -> f64 {
+    if axis == 0u8 { p.x } else if axis == 1u8 { p.y } else { p.z }
+}
+
+/// Applies a 4x4 transform to points (and rotates the normals with its upper 3x3 part).
+pub fn PointCloud.transform(mut c: PointCloud, m: math.DMat4) {
+    for p in mut c.points { p = m.transform_point3(p) }
+    for n in mut c.normals { n = m.transform_vector3(n) }
+}
+
+pub fn PointCloud.translate(mut c: PointCloud, offset: math.DVec3) {
+    for p in mut c.points { p = p.add(offset) }
+}
+
+/// Scales about `center`.
+pub fn PointCloud.scale(mut c: PointCloud, factor: f64, center: math.DVec3) {
+    for p in mut c.points { p = p.sub(center).scale(factor).add(center) }
+}
+
+/// Rotates about `center`.
+pub fn PointCloud.rotate(mut c: PointCloud, rotation: math.DMat3, center: math.DVec3) {
+    for p in mut c.points { p = rotation.mul_vec3(p.sub(center)).add(center) }
+    for n in mut c.normals { n = rotation.mul_vec3(n) }
+}
+
+/// The mean of the points; the origin for an empty cloud.
+pub fn PointCloud.center(c: PointCloud) -> math.DVec3 { mean(c.points.view_of()) }
+
+pub fn mean(points: [math.DVec3]) -> math.DVec3 {
+    if points.len() == 0u64 { return vec3(0.0, 0.0, 0.0) }
+    let sx = 0.0
+    let sy = 0.0
+    let sz = 0.0
+    for p in points {
+        sx += p.x
+        sy += p.y
+        sz += p.z
+    }
+    let n = points.len().to_f64()
+    vec3(sx / n, sy / n, sz / n)
+}
+
+pub fn PointCloud.bounds(c: PointCloud) -> Aabb { Aabb.from_points(c.points.view_of()) }
+
+/// Keeps the points inside the box (its faces included).
+pub fn PointCloud.crop(c: PointCloud, box: Aabb) -> PointCloud {
+    let keep: Vec<u32> = []
+    for i in 0u64..c.len() {
+        if box.contains(c.points[i]) { keep.push(i.to_u32()) }
+    }
+    c.select_by_index(keep.view_of(), false)
+}
+
+/// Drops points with a NaN or infinite coordinate.
+pub fn PointCloud.remove_non_finite_points(c: PointCloud) -> PointCloud {
+    let keep: Vec<u32> = []
+    for i in 0u64..c.len() {
+        if c.points[i].is_finite() { keep.push(i.to_u32()) }
+    }
+    c.select_by_index(keep.view_of(), false)
+}
+
+/// Keeps the first of every group of points with exactly the same coordinates.
+pub fn PointCloud.remove_duplicated_points(c: PointCloud) -> PointCloud {
+    let seen: Set<PointKey> = Set.new<PointKey>()
+    let keep: Vec<u32> = []
+    for i in 0u64..c.len() {
+        if seen.insert(PointKey.of(c.points[i])) { keep.push(i.to_u32()) }
+    }
+    c.select_by_index(keep.view_of(), false)
+}
+
+/// Exact coordinates, usable as a map key. `-0.0` counts as `0.0`.
+@derive(Copy, Eq, Hash)
+pub struct PointKey {
+    pub x: u64
+    pub y: u64
+    pub z: u64
+}
+
+pub fn PointKey.of(p: math.DVec3) -> PointKey {
+    PointKey { x: (p.x + 0.0).to_bits(), y: (p.y + 0.0).to_bits(), z: (p.z + 0.0).to_bits() }
+}
+
+/// An axis-aligned box.
+@derive(Copy)
+pub struct Aabb {
+    pub min: math.DVec3
+    pub max: math.DVec3
+}
+
+/// The smallest box around the points; a box of zero size at the origin if there are none.
+pub fn Aabb.from_points(points: [math.DVec3]) -> Aabb {
+    if points.len() == 0u64 { return Aabb { min: vec3(0.0, 0.0, 0.0), max: vec3(0.0, 0.0, 0.0) } }
+    let lo = points[0u64]
+    let hi = points[0u64]
+    for p in points {
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    Aabb { min: lo, max: hi }
+}
+
+pub fn Aabb.center(b: Aabb) -> math.DVec3 { b.min.add(b.max).scale(0.5) }
+
+/// The side lengths.
+pub fn Aabb.extent(b: Aabb) -> math.DVec3 { b.max.sub(b.min) }
+
+pub fn Aabb.max_extent(b: Aabb) -> f64 {
+    let e = b.extent()
+    std.f64.max(e.x, std.f64.max(e.y, e.z))
+}
+
+pub fn Aabb.volume(b: Aabb) -> f64 {
+    let e = b.extent()
+    e.x * e.y * e.z
+}
+
+pub fn Aabb.contains(b: Aabb, p: math.DVec3) -> bool {
+    p.x >= b.min.x && p.x <= b.max.x && p.y >= b.min.y && p.y <= b.max.y && p.z >= b.min.z && p.z <= b.max.z
+}
+
+/// Segments between points, for wireframes, correspondences and boxes.
+pub struct LineSet {
+    pub points: Vec<math.DVec3> = []
+    pub lines: Vec<[u32; 2]> = []
+    pub colors: Vec<math.DVec3> = []
+}
+
+pub fn LineSet.paint_uniform_color(mut s: LineSet, color: math.DVec3) {
+    s.colors = Vec.filled(s.lines.len(), color)
+}
+
+/// The twelve edges of a box.
+pub fn LineSet.from_aabb(b: Aabb) -> LineSet {
+    let points: Vec<math.DVec3> = []
+    for i in 0u32..8u32 {
+        points.push(vec3(
+            if (i & 1u32) != 0u32 { b.max.x } else { b.min.x },
+            if (i & 2u32) != 0u32 { b.max.y } else { b.min.y },
+            if (i & 4u32) != 0u32 { b.max.z } else { b.min.z },
+        ))
+    }
+    LineSet { points, lines: box_edges() }
+}
+
+fn box_edges() -> Vec<[u32; 2]> {
+    let lines: Vec<[u32; 2]> = []
+    for i in 0u32..8u32 {
+        for bit in [1u32, 2u32, 4u32] {
+            if (i & bit) == 0u32 { lines.push([i, i | bit]) }
+        }
+    }
+    lines
+}

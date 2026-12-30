@@ -1,0 +1,61 @@
+namespace viz
+
+/// A camera that looks at `target` from `distance` away. The columns of `orientation` are its
+/// right, up and backward directions in the world.
+pub struct Camera {
+    pub target: math.DVec3
+    pub orientation: math.DMat3
+    pub distance: f64
+    /// Vertical field of view, in radians.
+    pub fov_y: f64 = 0.7853981633974483
+    /// Half the diagonal of what is being looked at; sets the clipping planes.
+    pub radius: f64
+}
+
+/// Looks along -z with y up, from far enough to see the whole box.
+pub fn Camera.fit(box: redfacet.Aabb) -> Camera {
+    let radius = std.f64.max(box.extent().length() * 0.5, 1.0e-6)
+    let fov = 0.7853981633974483f64
+    Camera { target: box.center(), orientation: math.DMat3.from_diagonal(redfacet.vec3(1.0, 1.0, 1.0)), distance: radius / std.f64.sin(fov * 0.5) * 1.02, radius }
+}
+
+/// Turns around the target (radians): `yaw` about the camera's up axis, then `pitch` about its
+/// right axis. A positive `pitch` moves the camera up, to look down on the scene.
+pub fn Camera.orbit(mut c: Camera, yaw: f64, pitch: f64) {
+    let turn = math.DMat3.from_rotation_y(-yaw).mul(math.DMat3.from_rotation_x(-pitch))
+    c.orientation = orthonormal(c.orientation.mul(turn))
+}
+
+// Removes the drift that many small rotations accumulate.
+priv fn orthonormal(m: math.DMat3) -> math.DMat3 {
+    let right = m.mul_vec3(redfacet.vec3(1.0, 0.0, 0.0)).normalize_or_zero()
+    let up0 = m.mul_vec3(redfacet.vec3(0.0, 1.0, 0.0))
+    let up = up0.sub(right.scale(up0.dot(right))).normalize_or_zero()
+    math.DMat3.from_cols(right, up, right.cross(up))
+}
+
+/// Slides the view; the arguments are fractions of the window height.
+pub fn Camera.pan(mut c: Camera, dx: f64, dy: f64) {
+    let size = 2.0 * c.distance * (c.fov_y * 0.5).sin() / (c.fov_y * 0.5).cos()
+    let right = c.orientation.mul_vec3(redfacet.vec3(1.0, 0.0, 0.0))
+    let up = c.orientation.mul_vec3(redfacet.vec3(0.0, 1.0, 0.0))
+    c.target = c.target.sub(right.scale(dx * size)).add(up.scale(dy * size))
+}
+
+/// Moves towards the target (`steps` positive) or away from it.
+pub fn Camera.zoom(mut c: Camera, steps: f64) {
+    c.distance = std.f64.clamp(c.distance * std.f64.pow(0.9, steps), c.radius * 0.02, c.radius * 100.0)
+}
+
+pub fn Camera.eye(c: Camera) -> math.DVec3 {
+    c.target.add(c.orientation.mul_vec3(redfacet.vec3(0.0, 0.0, c.distance)))
+}
+
+// The projection times the view, for coordinates relative to `origin`.
+fn Camera.matrix(c: Camera, aspect: f64, origin: math.DVec3) -> math.DMat4 {
+    let up = c.orientation.mul_vec3(redfacet.vec3(0.0, 1.0, 0.0))
+    let view = math.DMat4.look_at_rh(c.eye().sub(origin), c.target.sub(origin), up)
+    let near = std.f64.max(c.distance - c.radius * 3.0, c.distance * 0.01)
+    let far = c.distance + c.radius * 6.0
+    math.DMat4.perspective_rh_no(c.fov_y, aspect, near, far).mul(view)
+}

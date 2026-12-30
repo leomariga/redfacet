@@ -1,0 +1,482 @@
+namespace bench
+
+// Mirrors reference.py: same files, same parameters, same number of repetitions. Prints
+// `RESULT name redfacet median-ms check`.
+
+const REPS: u64 = 5
+
+priv struct Timer {
+    samples: Vec<f64>
+    started: u64
+}
+
+priv fn Timer.new() -> Timer { Timer { samples: [], started: 0u64 } }
+
+priv fn Timer.start(mut t: Timer) { t.started = std.perf.now_ns() }
+
+priv fn Timer.stop(mut t: Timer) { t.samples.push((std.perf.now_ns() - t.started).to_f64() / 1.0e6) }
+
+// The median of everything but the first (warm-up) run.
+priv fn Timer.report(t: Timer, name: str, check: f64) needs { std.sys.Stdio } {
+    let kept: Vec<f64> = []
+    for i in 1u64..t.samples.len() { kept.push(t.samples[i]) }
+    kept.sort_by({ (a: f64, b: f64) -> std.Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    std.sys.Stdio.eprintln("RESULT\t$name\tredfacet\t${kept[kept.len() / 2u64]}\t$check")
+}
+
+priv fn path(name: str) -> str { "build/bench/$name" }
+
+priv fn mean_abs_z(v: Vec<math.DVec3>) -> f64 {
+    let sum = 0.0
+    for n in v { sum += n.z.abs() }
+    sum / v.len().to_f64()
+}
+
+priv fn mean(v: Vec<f64>) -> f64 {
+    let sum = 0.0
+    for x in v { sum += x }
+    sum / v.len().to_f64()
+}
+
+priv fn files() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, redfacet.Error } {
+    let t = Timer.new()
+    let check: f64 = 0.0
+    for _ in 0u64..REPS + 1u64 {
+        t.start()
+        let c = redfacet.read_point_cloud(path("cloud_1m.ply"))?
+        t.stop()
+        check = c.len().to_f64()
+    }
+    t.report("read_ply", check)
+    let big = redfacet.read_point_cloud(path("cloud_1m.ply"))?
+    let w = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        w.start()
+        redfacet.write_point_cloud(path("out.ply"), big, false)?
+        w.stop()
+    }
+    w.report("write_ply", 1.0)
+    let x = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        x.start()
+        let c = redfacet.read_point_cloud(path("cloud_500k.xyz"))?
+        x.stop()
+        check = c.len().to_f64()
+    }
+    x.report("read_xyz", check)
+}
+
+priv fn clouds() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, redfacet.Error } {
+    let big = redfacet.read_point_cloud(path("cloud_1m.ply"))?
+    let mid = redfacet.read_point_cloud(path("cloud_200k.ply"))?
+    let small = redfacet.read_point_cloud(path("cloud_100k.ply"))?
+    let other = redfacet.read_point_cloud(path("other_200k.ply"))?
+    let plane = redfacet.read_point_cloud(path("plane_500k.ply"))?
+    let check: f64 = 0.0
+
+    let voxel = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        voxel.start()
+        let out = big.voxel_down_sample(0.05)?
+        voxel.stop()
+        check = out.len().to_f64()
+    }
+    voxel.report("voxel_downsample", check)
+
+    let knn = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        knn.start()
+        let found = redfacet.KdTree.new(big.points.view_of()).knn_batch(mid.points.view_of(), 16u64)?
+        knn.stop()
+        check = 0.0
+        for q in 0u64..mid.len() { check += found[q * 16u64 + 15u64].distance_sq.sqrt() }
+    }
+    knn.report("knn", check)
+
+    let normals = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        let c = mid.select_by_index([], true)
+        normals.start()
+        c.estimate_normals(.Knn { k: 30u64 })
+        normals.stop()
+        check = mean_abs_z(c.normals)
+    }
+    normals.report("normals", check)
+
+    let stat = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        stat.start()
+        let r = mid.remove_statistical_outlier(20u64, 2.0)?
+        stat.stop()
+        check = r.indices.len().to_f64()
+    }
+    stat.report("statistical_outliers", check)
+
+    let radius = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        radius.start()
+        let r = mid.remove_radius_outlier(16u64, 0.1)?
+        radius.stop()
+        check = r.indices.len().to_f64()
+    }
+    radius.report("radius_outliers", check)
+
+    let dbscan = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        dbscan.start()
+        let labels = small.cluster_dbscan(0.08, 10u64)?
+        dbscan.stop()
+        let top = -1i32
+        for l in labels { top = std.num.max(top, l) }
+        check = (top + 1i32).to_f64()
+    }
+    dbscan.report("dbscan", check)
+
+    let ransac = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        ransac.start()
+        let p = plane.segment_plane(0.02, 1000u64, 1.0, 1u64)?
+        ransac.stop()
+        check = p.inliers.len().to_f64()
+    }
+    ransac.report("ransac_plane", check)
+
+    let fps = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        fps.start()
+        let out = small.farthest_point_down_sample(1000u64, 0u64)?
+        fps.stop()
+        check = 0.0
+        for p in out.points { check += p.x + p.y + p.z }
+    }
+    fps.report("farthest_points", check)
+
+    let distance = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        distance.start()
+        let d = mid.distance_to(other)?
+        distance.stop()
+        check = mean(d)
+    }
+    distance.report("cloud_distance", check)
+
+    let target = redfacet.read_point_cloud(path("cloud_100k.ply"))?
+    target.estimate_normals(.Knn { k: 30u64 })
+    let source = redfacet.read_point_cloud(path("moved_100k.ply"))?
+    let identity = math.DMat4.from_translation(redfacet.vec3(0.0, 0.0, 0.0))
+    let icp = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        icp.start()
+        let r = redfacet.registration_icp(source, target, 0.3, identity, .PointToPlane, redfacet.IcpCriteria { max_iteration: 30u64, relative_fitness: 0.0, relative_rmse: 0.0 })?
+        icp.stop()
+        check = r.inlier_rmse
+    }
+    icp.report("icp_point_to_plane", check)
+}
+
+priv fn meshes() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, redfacet.Error } {
+    let big = redfacet.read_triangle_mesh(path("mesh_500k.ply"))?
+    let small = redfacet.read_triangle_mesh(path("mesh_100k.ply"))?
+    let check: f64 = 0.0
+
+    let normals = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        let m = big.crop(big.bounds())
+        normals.start()
+        m.compute_vertex_normals()
+        normals.stop()
+        check = mean_abs_z(m.vertex_normals)
+    }
+    normals.report("vertex_normals", check)
+
+    let taubin = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        let m = redfacet.TriangleMesh { vertices: big.vertices.clone(), triangles: big.triangles.clone() }
+        taubin.start()
+        m.filter_smooth_taubin(10u64, 0.5, -0.53)
+        taubin.stop()
+        check = m.surface_area()
+    }
+    taubin.report("taubin_smoothing", check)
+
+    let sample = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        sample.start()
+        let c = big.sample_points_uniformly(1000000u64, 1u64)?
+        sample.stop()
+        check = c.len().to_f64()
+    }
+    sample.report("sample_surface", check)
+
+    let subdivide = Timer.new()
+    for _ in 0u64..4u64 {
+        subdivide.start()
+        let m = small.subdivide_loop(1u64)?
+        subdivide.stop()
+        check = m.surface_area()
+    }
+    subdivide.report("loop_subdivision", check)
+
+    let decimate = Timer.new()
+    for _ in 0u64..4u64 {
+        decimate.start()
+        let m = small.simplify_quadric_decimation(10000u64)?
+        decimate.stop()
+        check = m.surface_area()
+    }
+    decimate.report("decimation", check)
+
+    let poisson = Timer.new()
+    for _ in 0u64..4u64 {
+        poisson.start()
+        let c = small.sample_points_poisson_disk(10000u64, 5u64, 1u64)?
+        poisson.stop()
+        check = c.len().to_f64()
+    }
+    poisson.report("poisson_disk", check)
+}
+
+priv fn more_files() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, redfacet.Error } {
+    let mesh = redfacet.read_triangle_mesh(path("mesh_100k.ply"))?
+    mesh.compute_triangle_normals()
+    let big = redfacet.read_point_cloud(path("cloud_1m.ply"))?
+    let mid = redfacet.read_point_cloud(path("cloud_200k.ply"))?
+    for ext in ["obj", "stl", "off"] {
+        let t = Timer.new()
+        let check: f64 = 0.0
+        for _ in 0u64..REPS + 1u64 {
+            t.start()
+            let m = redfacet.read_triangle_mesh(path("in.$ext"))?
+            t.stop()
+            check = if ext == "stl" { m.triangles.len().to_f64() } else { m.vertices.len().to_f64() }
+        }
+        t.report("read_$ext", check)
+    }
+    for ext in ["obj", "stl", "off"] {
+        let t = Timer.new()
+        for _ in 0u64..REPS + 1u64 {
+            t.start()
+            redfacet.write_triangle_mesh(path("out.$ext"), mesh, false)?
+            t.stop()
+        }
+        t.report("write_$ext", 1.0)
+    }
+    let r = Timer.new()
+    let check: f64 = 0.0
+    for _ in 0u64..REPS + 1u64 {
+        r.start()
+        let c = redfacet.read_point_cloud(path("in.pcd"))?
+        r.stop()
+        check = c.len().to_f64()
+    }
+    r.report("read_pcd", check)
+    let p = Timer.new()
+    let a = Timer.new()
+    let x = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        p.start()
+        redfacet.write_pcd_single(path("out.pcd"), big)?
+        p.stop()
+        a.start()
+        redfacet.write_point_cloud(path("out_ascii.ply"), mid, true)?
+        a.stop()
+        x.start()
+        redfacet.write_point_cloud(path("out.xyz"), mid, true)?
+        x.stop()
+    }
+    p.report("write_pcd", 1.0)
+    a.report("write_ply_ascii", 1.0)
+    x.report("write_xyz", 1.0)
+}
+
+priv fn more_clouds() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, redfacet.Error } {
+    let big = redfacet.read_point_cloud(path("cloud_1m.ply"))?
+    let mid = redfacet.read_point_cloud(path("cloud_200k.ply"))?
+    let target = redfacet.read_point_cloud(path("cloud_100k.ply"))?
+    let source = redfacet.read_point_cloud(path("moved_100k.ply"))?
+    let turn = math.DMat4.from_mat3_translation(math.DMat3.from_cols(redfacet.vec3(0.0, 1.0, 0.0), redfacet.vec3(-1.0, 0.0, 0.0), redfacet.vec3(0.0, 0.0, 1.0)), redfacet.vec3(1.0, 2.0, 3.0))
+    let check: f64 = 0.0
+
+    let t = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        let c: redfacet.PointCloud = big.select_by_index([], true)
+        t.start()
+        c.transform(turn)
+        t.stop()
+        check = 0.0
+        for i in 0u64..c.len() { check += c.points[i].x + c.points[i].y + c.points[i].z }
+    }
+    t.report("transform", check)
+
+    let u = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        u.start()
+        let c = big.uniform_down_sample(10u64)?
+        u.stop()
+        check = c.len().to_f64()
+    }
+    u.report("uniform_downsample", check)
+
+    let rd = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        rd.start()
+        let c = big.random_down_sample(0.1, 1u64)?
+        rd.stop()
+        check = c.len().to_f64()
+    }
+    rd.report("random_downsample", check)
+
+    let nn = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        nn.start()
+        let d = mid.nearest_neighbor_distances()
+        nn.stop()
+        check = mean(d)
+    }
+    nn.report("nn_distance", check)
+
+    let mc = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        mc.start()
+        let s = big.mean_and_covariance()
+        mc.stop()
+        check = s.covariance.xx + s.covariance.yy + s.covariance.zz
+    }
+    mc.report("mean_covariance", check)
+
+    let mh = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        mh.start()
+        let d = big.mahalanobis_distances()?
+        mh.stop()
+        check = mean(d)
+    }
+    mh.report("mahalanobis", check)
+
+    let vg = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        vg.start()
+        let g = redfacet.VoxelGrid.from_point_cloud(big, 0.05)?
+        vg.stop()
+        check = g.len().to_f64()
+    }
+    vg.report("voxel_grid", check)
+
+    let identity = math.DMat4.from_translation(redfacet.vec3(0.0, 0.0, 0.0))
+    let icp = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        icp.start()
+        let r = redfacet.registration_icp(source, target, 0.3, identity, .PointToPoint, redfacet.IcpCriteria { max_iteration: 30u64, relative_fitness: 0.0, relative_rmse: 0.0 })?
+        icp.stop()
+        check = r.inlier_rmse
+    }
+    icp.report("icp_point_to_point", check)
+}
+
+priv fn copy_of(m: redfacet.TriangleMesh) -> redfacet.TriangleMesh {
+    redfacet.TriangleMesh { vertices: m.vertices.clone(), triangles: m.triangles.clone() }
+}
+
+priv fn more_meshes() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, redfacet.Error } {
+    let m = redfacet.read_triangle_mesh(path("mesh_100k.ply"))?
+    let check: f64 = 0.0
+
+    let sa = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        sa.start()
+        check = m.surface_area()
+        sa.stop()
+    }
+    sa.report("surface_area", check)
+
+    let mf = Timer.new()
+    for _ in 0u64..4u64 {
+        mf.start()
+        let a = m.is_edge_manifold(false)
+        let b = m.is_vertex_manifold()
+        let c = m.is_orientable()
+        mf.stop()
+        check = (if a { 1.0 } else { 0.0 }) + (if b { 1.0 } else { 0.0 }) + (if c { 1.0 } else { 0.0 })
+    }
+    mf.report("manifold_checks", check)
+
+    let cc = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        cc.start()
+        let r = m.cluster_connected_triangles()
+        cc.stop()
+        check = r.sizes.len().to_f64()
+    }
+    cc.report("connected_components", check)
+
+    let ss = Timer.new()
+    let ls = Timer.new()
+    let simple: f64 = 0.0
+    for _ in 0u64..REPS + 1u64 {
+        let one = copy_of(m)
+        ss.start()
+        one.filter_smooth_simple(10u64)
+        ss.stop()
+        simple = one.surface_area()
+        let two = copy_of(m)
+        ls.start()
+        two.filter_smooth_laplacian(10u64, 0.5)
+        ls.stop()
+        check = two.surface_area()
+    }
+    ss.report("simple_smoothing", simple)
+    ls.report("laplacian_smoothing", check)
+
+    let md = Timer.new()
+    for _ in 0u64..4u64 {
+        md.start()
+        let out = m.subdivide_midpoint(1u64)
+        md.stop()
+        check = out.surface_area()
+    }
+    md.report("midpoint_subdivision", check)
+
+    let vc = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        vc.start()
+        let out = m.simplify_vertex_clustering(0.1)?
+        vc.stop()
+        check = out.vertices.len().to_f64()
+    }
+    vc.report("vertex_clustering", check)
+
+    let soup = redfacet.TriangleMesh {}
+    for t in m.triangles {
+        let base = soup.vertices.len().to_u32()
+        for v in t { soup.vertices.push(m.vertices[v.to_u64()]) }
+        soup.triangles.push([base, base + 1u32, base + 2u32])
+    }
+    let wv = Timer.new()
+    for _ in 0u64..REPS + 1u64 {
+        let one = copy_of(soup)
+        wv.start()
+        one.remove_duplicated_vertices()
+        wv.stop()
+        check = one.vertices.len().to_f64()
+    }
+    wv.report("weld_vertices", check)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let status = try {
+            files()?
+            clouds()?
+            meshes()?
+            more_files()?
+            more_clouds()?
+            more_meshes()?
+            0u8
+        } catch {
+            redfacet.Error.InvalidArgument { message } => { std.sys.Stdio.eprintln(message); 1u8 }
+            redfacet.Error.Parse { line, message } => { std.sys.Stdio.eprintln("line $line: $message"); 1u8 }
+            _ => 2u8,
+        }
+        status
+    }
+}

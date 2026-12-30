@@ -1,0 +1,10 @@
+/// Times redfacet on the same data as the reference libraries: `make bench`.
+Package {
+    name: "bench"
+    src: "."
+    caps: [.Fs, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "redfacet", source: .Path { path: "../core" }, caps: [.Fs, .Scheduler] },
+        Dep { name: "math", source: .Blood },
+    ]
+}

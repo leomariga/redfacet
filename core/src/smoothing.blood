@@ -1,0 +1,96 @@
+namespace redfacet
+
+// The vertices joined to each vertex by an edge, as offsets into one list.
+struct Rings {
+    start: Vec<u64>
+    other: Vec<u32>
+}
+
+fn rings_of(m: TriangleMesh) -> Rings {
+    let seen: Set<u64> = Set.new<u64>()
+    let edges: Vec<[u32; 2]> = []
+    for t in m.triangles {
+        for k in 0u64..3u64 {
+            let a = t[k]
+            let b = t[(k + 1u64) % 3u64]
+            if a != b && seen.insert(edge_key(a, b)) { edges.push([a, b]) }
+        }
+    }
+    let n = m.vertices.len()
+    let start: Vec<u64> = Vec.filled(n + 1u64, 0u64)
+    for e in edges {
+        start[e[0].to_u64() + 1u64] += 1u64
+        start[e[1].to_u64() + 1u64] += 1u64
+    }
+    for i in 1u64..n + 1u64 { start[i] += start[i - 1u64] }
+    let next = start.clone()
+    let other: Vec<u32> = Vec.filled(edges.len() * 2u64, 0u32)
+    for e in edges {
+        for k in 0u64..2u64 {
+            let v = e[k].to_u64()
+            other[next[v]] = e[1u64 - k]
+            next[v] += 1u64
+        }
+    }
+    Rings { start, other }
+}
+
+/// Replaces every vertex with the average of itself and its neighbours.
+pub fn TriangleMesh.filter_smooth_simple(mut m: TriangleMesh, iterations: u64) {
+    let rings = rings_of(m)
+    let from = m.vertices.clone()
+    for _ in 0u64..iterations {
+        for i in 0u64..m.vertices.len() {
+            let sum = from[i]
+            for k in rings.start[i]..rings.start[i + 1u64] { sum = sum.add(from[rings.other[k].to_u64()]) }
+            m.vertices[i] = sum.scale(1.0 / (rings.start[i + 1u64] - rings.start[i] + 1u64).to_f64())
+        }
+        for i in 0u64..from.len() { from[i] = m.vertices[i] }
+    }
+    m.refresh_normals()
+}
+
+// One step towards (or, with a negative factor, away from) the neighbours, closer ones weighing more.
+priv fn laplacian_step(mut m: TriangleMesh, rings: Rings, factor: f64, mut from: Vec<math.DVec3>) {
+    for i in 0u64..from.len() { from[i] = m.vertices[i] }
+    for i in 0u64..m.vertices.len() {
+        let p = from[i]
+        let sum = vec3(0.0, 0.0, 0.0)
+        let total = 0.0
+        for k in rings.start[i]..rings.start[i + 1u64] {
+            let q = from[rings.other[k].to_u64()]
+            let weight = 1.0 / (p.distance(q) + 1.0e-12)
+            sum = sum.add(q.scale(weight))
+            total += weight
+        }
+        if total > 0.0 { m.vertices[i] = p.add(sum.scale(1.0 / total).sub(p).scale(factor)) }
+    }
+}
+
+/// Laplacian smoothing; `lambda` (0 to 1) is how far each step goes. It shrinks the mesh.
+pub fn TriangleMesh.filter_smooth_laplacian(mut m: TriangleMesh, iterations: u64, lambda: f64) {
+    let rings = rings_of(m)
+    let scratch = m.vertices.clone()
+    for _ in 0u64..iterations { laplacian_step(mut m, rings, lambda, mut scratch) }
+    m.refresh_normals()
+}
+
+/// Taubin smoothing: a step in and a step out, which smooths without shrinking. The usual values
+/// are `lambda` 0.5 and `mu` -0.53.
+pub fn TriangleMesh.filter_smooth_taubin(mut m: TriangleMesh, iterations: u64, lambda: f64, mu: f64) {
+    let rings = rings_of(m)
+    let scratch = m.vertices.clone()
+    for _ in 0u64..iterations {
+        laplacian_step(mut m, rings, lambda, mut scratch)
+        laplacian_step(mut m, rings, mu, mut scratch)
+    }
+    m.refresh_normals()
+}
+
+priv fn TriangleMesh.refresh_normals(mut m: TriangleMesh) {
+    if m.has_vertex_normals() {
+        m.compute_vertex_normals()
+    } else if m.has_triangle_normals() {
+        m.compute_triangle_normals()
+    }
+}

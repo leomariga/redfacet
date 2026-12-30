@@ -1,0 +1,248 @@
+namespace redfacet
+
+/// What ICP found: `transformation` moves the source onto the target.
+pub struct Registration {
+    pub transformation: math.DMat4
+    /// The fraction of source points that have a target point within the distance.
+    pub fitness: f64
+    /// Root mean square distance of those pairs.
+    pub inlier_rmse: f64
+    /// The pairs, as (source index, target index).
+    pub correspondences: Vec<[u32; 2]>
+    pub iterations: u64
+}
+
+/// When to stop: after `max_iteration` steps, or when fitness and error stop changing.
+@derive(Copy)
+pub struct IcpCriteria {
+    pub max_iteration: u64 = 30
+    pub relative_fitness: f64 = 1.0e-6
+    pub relative_rmse: f64 = 1.0e-6
+}
+
+/// What ICP minimises.
+@derive(Copy, Eq)
+pub enum IcpMethod {
+    /// The distance between paired points.
+    PointToPoint
+    /// The distance to the plane of the target point; needs target normals. Converges faster.
+    PointToPlane
+}
+
+/// Pairs each transformed source point with its nearest target point within `max_distance`.
+pub fn evaluate_registration(source: PointCloud, target: PointCloud, max_distance: f64, transformation: math.DMat4) -> Registration needs { std.tasks.Tasks } fails { Error } {
+    check_inputs(source, target, max_distance)?
+    let tree = KdTree.new(target.points.view_of())
+    pair_up(tree, source.points.view_of(), transformation, max_distance)
+}
+
+priv fn check_inputs(source: PointCloud, target: PointCloud, max_distance: f64) fails { Error } {
+    if source.is_empty() || target.is_empty() { fail .InvalidArgument { message: "both clouds need points" } }
+    if !(max_distance > 0.0) { fail .InvalidArgument { message: "max_distance must be positive" } }
+}
+
+priv fn pair_up(tree: KdTree, source: [math.DVec3], transformation: math.DMat4, max_distance: f64) -> Registration needs { std.tasks.Tasks } {
+    let n = source.len()
+    let found: Vec<Neighbor> = Vec.filled(n, Neighbor { index: 0u32, distance_sq: -1.0 })
+    std.tasks.par_for_chunks_mut(mut found.items.slice_mut(0u64, n), 256u64, { (chunk: u64, mut part: [Neighbor]) -> () =>
+        let near: Vec<Neighbor> = []
+        for k in 0u64..part.len() {
+            tree.hybrid_into(transformation.transform_point3(source[chunk * 256u64 + k]), max_distance, 1u64, mut near)
+            if near.len() > 0u64 { part[k] = near[0u64] }
+        }
+    })
+    let pairs: Vec<[u32; 2]> = []
+    let error = 0.0
+    for i in 0u64..n {
+        if found[i].distance_sq >= 0.0 {
+            pairs.push([i.to_u32(), found[i].index])
+            error += found[i].distance_sq
+        }
+    }
+    let count = pairs.len()
+    Registration {
+        transformation: transformation.clone(),
+        fitness: count.to_f64() / n.to_f64(),
+        inlier_rmse: if count > 0u64 { (error / count.to_f64()).sqrt() } else { 0.0 },
+        correspondences: pairs,
+        iterations: 0u64,
+    }
+}
+
+/// Iterative closest point: refines `initial` until the source lies on the target.
+pub fn registration_icp(source: PointCloud, target: PointCloud, max_distance: f64, initial: math.DMat4, method: IcpMethod, criteria: IcpCriteria) -> Registration needs { std.tasks.Tasks } fails { Error } {
+    check_inputs(source, target, max_distance)?
+    if method == .PointToPlane && !target.has_normals() {
+        fail .InvalidArgument { message: "point-to-plane needs target normals (see estimate_normals)" }
+    }
+    let tree = KdTree.new(target.points.view_of())
+    let result = pair_up(tree, source.points.view_of(), initial, max_distance)
+    let steps = 0u64
+    while steps < criteria.max_iteration && result.correspondences.len() >= 3u64 {
+        let step = match method {
+            .PointToPoint => fit_rigid(source, target, result),
+            .PointToPlane => fit_to_planes(source, target, result),
+        }
+        let .Some(update) = step else { break }
+        steps += 1u64
+        let next = pair_up(tree, source.points.view_of(), update.mul(result.transformation), max_distance)
+        let settled = (next.fitness - result.fitness).abs() < criteria.relative_fitness &&
+            (next.inlier_rmse - result.inlier_rmse).abs() < criteria.relative_rmse
+        result = next
+        if settled { break }
+    }
+    result.iterations = steps
+    result
+}
+
+// The rigid motion that best moves the paired source points onto their targets (Horn's method:
+// the rotation is the eigenvector of a 4x4 matrix built from the cross covariance).
+priv fn fit_rigid(source: PointCloud, target: PointCloud, r: Registration) -> Option<math.DMat4> {
+    let n = r.correspondences.len().to_f64()
+    let from = vec3(0.0, 0.0, 0.0)
+    let to = vec3(0.0, 0.0, 0.0)
+    for c in r.correspondences {
+        from = from.add(r.transformation.transform_point3(source.points[c[0].to_u64()]))
+        to = to.add(target.points[c[1].to_u64()])
+    }
+    from = from.scale(1.0 / n)
+    to = to.scale(1.0 / n)
+    let s: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for c in r.correspondences {
+        let p = r.transformation.transform_point3(source.points[c[0].to_u64()]).sub(from)
+        let q = target.points[c[1].to_u64()].sub(to)
+        s[0] += p.x * q.x
+        s[1] += p.x * q.y
+        s[2] += p.x * q.z
+        s[3] += p.y * q.x
+        s[4] += p.y * q.y
+        s[5] += p.y * q.z
+        s[6] += p.z * q.x
+        s[7] += p.z * q.y
+        s[8] += p.z * q.z
+    }
+    let k: [f64; 16] = [
+        s[0] + s[4] + s[8], s[5] - s[7], s[6] - s[2], s[1] - s[3],
+        s[5] - s[7], s[0] - s[4] - s[8], s[1] + s[3], s[6] + s[2],
+        s[6] - s[2], s[1] + s[3], s[4] - s[0] - s[8], s[5] + s[7],
+        s[1] - s[3], s[6] + s[2], s[5] + s[7], s[8] - s[0] - s[4],
+    ]
+    let q = largest_eigenvector(k)
+    let w = q[0]
+    let x = q[1]
+    let y = q[2]
+    let z = q[3]
+    let rotation = math.DMat3.from_cols(
+        vec3(w * w + x * x - y * y - z * z, 2.0 * (x * y + w * z), 2.0 * (x * z - w * y)),
+        vec3(2.0 * (x * y - w * z), w * w - x * x + y * y - z * z, 2.0 * (y * z + w * x)),
+        vec3(2.0 * (x * z + w * y), 2.0 * (y * z - w * x), w * w - x * x - y * y + z * z),
+    )
+    .Some(math.DMat4.from_mat3_translation(rotation, to.sub(rotation.mul_vec3(from))))
+}
+
+// The unit eigenvector with the largest eigenvalue of a symmetric 4x4 matrix (Jacobi rotations).
+priv fn largest_eigenvector(m: [f64; 16]) -> [f64; 4] {
+    let a = m
+    let v: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let size = 0.0
+    for i in 0u64..16u64 { size += a[i].abs() }
+    for _sweep in 0u64..32u64 {
+        let off = a[1].abs() + a[2].abs() + a[3].abs() + a[6].abs() + a[7].abs() + a[11].abs()
+        if off <= size * 1.0e-15 { break }
+        for p in 0u64..3u64 {
+            for q in p + 1u64..4u64 {
+                let apq = a[p * 4u64 + q]
+                if apq == 0.0 { continue }
+                let theta = (a[q * 5u64] - a[p * 5u64]) / (2.0 * apq)
+                let t = std.f64.copysign(1.0, theta) / (theta.abs() + (theta * theta + 1.0).sqrt())
+                let c = 1.0 / (t * t + 1.0).sqrt()
+                let s = t * c
+                for k in 0u64..4u64 {
+                    let akp = a[k * 4u64 + p]
+                    let akq = a[k * 4u64 + q]
+                    a[k * 4u64 + p] = c * akp - s * akq
+                    a[k * 4u64 + q] = s * akp + c * akq
+                }
+                for k in 0u64..4u64 {
+                    let apk = a[p * 4u64 + k]
+                    let aqk = a[q * 4u64 + k]
+                    a[p * 4u64 + k] = c * apk - s * aqk
+                    a[q * 4u64 + k] = s * apk + c * aqk
+                    let vkp = v[k * 4u64 + p]
+                    let vkq = v[k * 4u64 + q]
+                    v[k * 4u64 + p] = c * vkp - s * vkq
+                    v[k * 4u64 + q] = s * vkp + c * vkq
+                }
+            }
+        }
+    }
+    let best = 0u64
+    for i in 1u64..4u64 {
+        if a[i * 5u64] > a[best * 5u64] { best = i }
+    }
+    [v[best], v[4u64 + best], v[8u64 + best], v[12u64 + best]]
+}
+
+// One Gauss-Newton step of the point-to-plane error, linearised for a small rotation.
+priv fn fit_to_planes(source: PointCloud, target: PointCloud, r: Registration) -> Option<math.DMat4> {
+    let a: [f64; 36] = [
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+    let b: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for c in r.correspondences {
+        let p = r.transformation.transform_point3(source.points[c[0].to_u64()])
+        let q = target.points[c[1].to_u64()]
+        let n = target.normals[c[1].to_u64()]
+        let turn = p.cross(n)
+        let row: [f64; 6] = [turn.x, turn.y, turn.z, n.x, n.y, n.z]
+        let residual = p.sub(q).dot(n)
+        for i in 0u64..6u64 {
+            b[i] -= row[i] * residual
+            for j in 0u64..6u64 { a[i * 6u64 + j] += row[i] * row[j] }
+        }
+    }
+    let .Some(x) = solve6(a, b) else { return .None }
+    let rotation = math.DMat3.from_rotation_z(x[2])
+        .mul(math.DMat3.from_rotation_y(x[1]))
+        .mul(math.DMat3.from_rotation_x(x[0]))
+    .Some(math.DMat4.from_mat3_translation(rotation, vec3(x[3], x[4], x[5])))
+}
+
+// Gaussian elimination with partial pivoting.
+priv fn solve6(m: [f64; 36], rhs: [f64; 6]) -> Option<[f64; 6]> {
+    let a = m
+    let b = rhs
+    let size = 0.0
+    for i in 0u64..6u64 { size = std.f64.max(size, a[i * 7u64].abs()) }
+    for col in 0u64..6u64 {
+        let pivot = col
+        for row in col + 1u64..6u64 {
+            if a[row * 6u64 + col].abs() > a[pivot * 6u64 + col].abs() { pivot = row }
+        }
+        if !(a[pivot * 6u64 + col].abs() > size * 1.0e-12) { return .None }
+        if pivot != col {
+            for k in 0u64..6u64 {
+                let t = a[col * 6u64 + k]
+                a[col * 6u64 + k] = a[pivot * 6u64 + k]
+                a[pivot * 6u64 + k] = t
+            }
+            let t = b[col]
+            b[col] = b[pivot]
+            b[pivot] = t
+        }
+        for row in col + 1u64..6u64 {
+            let f = a[row * 6u64 + col] / a[col * 6u64 + col]
+            for k in col..6u64 { a[row * 6u64 + k] -= f * a[col * 6u64 + k] }
+            b[row] -= f * b[col]
+        }
+    }
+    let x: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0u64..6u64 {
+        let row = 5u64 - i
+        let sum = b[row]
+        for k in row + 1u64..6u64 { sum -= a[row * 6u64 + k] * x[k] }
+        x[row] = sum / a[row * 6u64 + row]
+    }
+    .Some(x)
+}
