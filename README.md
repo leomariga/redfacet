@@ -4,7 +4,7 @@
 
 # redfacet
 
-### 3D data processing and visualization, written in [Blood](https://github.com/anomalyco/blood)
+### Stupidly fast 3D data processing and visualization library, written in [Blood](https://github.com/anomalyco/blood)
 
 [![CI](https://github.com/leomariga/redfacet/actions/workflows/ci.yml/badge.svg)](https://github.com/leomariga/redfacet/actions/workflows/ci.yml)
 ![Version](https://img.shields.io/badge/version-0.1.0-cc2f49)
@@ -16,14 +16,21 @@
 
 </div>
 
-**redfacet** is a library for **point clouds** and **triangle meshes**: read and write the common
-3D formats, clean and measure scans, find planes and clusters, align them, simplify and smooth
-surfaces, and see the result in its own viewer. The core is pure Blood; only the window and OpenGL
-layer is C.
+**redfacet** is a 3D processing library for point clouds and triangle meshes. It has its own **viewer** and
+implements most of the common 3D processing methods, such as:
+
+- downsampling, normal estimation and outlier removal
+- RANSAC plane segmentation and DBSCAN clustering
+- ICP and FPFH global registration
+- Poisson surface reconstruction
+- mesh decimation, smoothing and subdivision
+
+**redfacet** is stupidly fast: while other libraries are still reading your STL, it has probably already
+finished the job. Have a look!
 
 ## ⚡ Performance
 
-![Time of redfacet and other libraries in twelve operations](docs/media/performance.png)
+![Time of redfacet and other libraries in fifteen operations](docs/media/performance.png)
 
 <div align="center">
 
@@ -109,17 +116,7 @@ blood pkg lock
 blood run --release app.main
 ```
 
-## 🧰 Features
-
-| | |
-|---|---|
-| 📂 **Files** | PLY · PCD · XYZ · PTS · OBJ · STL · OFF |
-| ☁️ **Point clouds** | downsampling · normals · outlier removal · DBSCAN · RANSAC · distances · bounding boxes |
-| 🔺 **Meshes** | primitives · smoothing · subdivision · decimation · sampling · topology checks · cleanup |
-| 🎯 **Search and alignment** | k-d tree · ICP point-to-point and point-to-plane · FPFH global registration |
-| 🏗️ **Reconstruction** | Poisson surface reconstruction |
-| 🧊 **Also** | voxel grids · line sets |
-| 🖼️ **Viewer** | interactive window · off-screen PNG rendering |
+## 🖱️ Viewer
 
 <details>
 <summary><b>🖱️ Viewer controls</b></summary>

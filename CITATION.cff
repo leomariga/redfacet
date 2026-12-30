@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use redfacet in your work, please cite it."
+title: "redfacet: 3D data processing and visualization in Blood"
+type: software
+authors:
+  - given-names: Leonardo
+    family-names: Mariga
+repository-code: "https://github.com/leomariga/redfacet"
+license: MIT
+version: 0.1.0
+keywords:
+  - point cloud
+  - triangle mesh
+  - 3D reconstruction
+  - registration
+  - computer vision
+  - robotics
