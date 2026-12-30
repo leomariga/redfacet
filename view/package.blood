@@ -12,6 +12,20 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["rf_*"]
-        linux: Link { c_sources: ["shim.c"], libs: ["glfw", "GL"] }
+        linux: Link { c_sources: ["shim.c"], libs: ["glfw"] }
+        // GLFW from Homebrew: brew install glfw
+        macos: Link {
+            c_sources: ["shim.c"]
+            c_flags: ["-I/opt/homebrew/include"]
+            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+            libs: ["glfw"]
+        }
+        // GLFW is built from the sources in vendor/, so there is nothing to install
+        windows: Link {
+            c_sources: ["shim.c", "vendor/glfw/src/context.c", "vendor/glfw/src/init.c", "vendor/glfw/src/input.c", "vendor/glfw/src/monitor.c", "vendor/glfw/src/platform.c", "vendor/glfw/src/vulkan.c", "vendor/glfw/src/window.c", "vendor/glfw/src/egl_context.c", "vendor/glfw/src/osmesa_context.c", "vendor/glfw/src/null_init.c", "vendor/glfw/src/null_monitor.c", "vendor/glfw/src/null_window.c", "vendor/glfw/src/null_joystick.c", "vendor/glfw/src/win32_module.c", "vendor/glfw/src/win32_time.c", "vendor/glfw/src/win32_thread.c", "vendor/glfw/src/win32_init.c", "vendor/glfw/src/win32_joystick.c", "vendor/glfw/src/win32_monitor.c", "vendor/glfw/src/win32_window.c", "vendor/glfw/src/wgl_context.c"]
+            include_dirs: ["vendor/glfw/include"]
+            c_flags: ["-D_GLFW_WIN32", "-DUNICODE", "-D_UNICODE", "-D_CRT_SECURE_NO_WARNINGS"]
+            libs: ["gdi32", "user32", "shell32"]
+        }
     }
 }

@@ -9,7 +9,7 @@
 [![CI](https://github.com/leomariga/redfacet/actions/workflows/ci.yml/badge.svg)](https://github.com/leomariga/redfacet/actions/workflows/ci.yml)
 ![Version](https://img.shields.io/badge/version-0.1.0-cc2f49)
 ![Blood](https://img.shields.io/badge/Blood-0.0.28-8a1c2c)
-![Platform](https://img.shields.io/badge/platform-Linux-555)
+![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-555)
 ![License](https://img.shields.io/badge/license-MIT-2ea44f)
 
 [**Performance**](#-performance) · [**Algorithms**](#-algorithms-step-by-step) · [**Quick start**](#-quick-start) · [**API**](docs/api.md)
@@ -52,6 +52,12 @@ curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 sudo apt install clang libglfw3-dev libgl-dev     # Debian and Ubuntu
 ```
+
+| System | Viewer needs | Status |
+|---|---|---|
+| 🐧 Linux | `libglfw3-dev`, OpenGL 3.3 | ✅ tested |
+| 🍎 macOS 15+, Apple Silicon | Xcode Command Line Tools, `brew install glfw` | 🧪 not yet tested on a Mac |
+| 🪟 Windows 10/11 x86-64 | LLVM and Visual Studio Build Tools ([Blood guide](https://github.com/anomalyco/blood/blob/main/docs/windows-bootstrap.md)); GLFW is included | 🧪 experimental, not yet tested on Windows |
 
 Create `package.blood`:
 
@@ -143,7 +149,7 @@ renderer.close()
 
 ## 🗺️ Roadmap
 
-- [ ] Viewer on macOS and Windows
+- [ ] Viewer verified on real macOS and Windows machines
 - [ ] Global registration
 - [ ] Surface reconstruction
 - [ ] RGB-D and TSDF integration

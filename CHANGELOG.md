@@ -9,4 +9,5 @@ First release.
 - Triangle meshes: primitives, checks, cleanup, smoothing, subdivision, simplification and sampling.
 - k-d tree, ICP registration, voxel grids.
 - PLY, PCD, XYZ, PTS, OBJ, STL and OFF files.
-- Viewer with an orbit camera, and off-screen rendering to PNG.
+- Viewer with an orbit camera, and off-screen rendering to PNG, on Linux, with first (untested)
+  support for macOS and Windows.

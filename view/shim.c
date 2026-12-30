@@ -2,8 +2,10 @@
  * The window and OpenGL layer of redfacet's viewer. It only moves bytes to the GPU and reports
  * input; cameras, scenes and colours are decided in Blood.
  */
-#define GL_GLEXT_PROTOTYPES
-#define GLFW_INCLUDE_GLEXT
+/* OpenGL 3.3 functions are looked up at run time, the same way on Linux, macOS and Windows. */
+#define GLAD_GL_IMPLEMENTATION
+#include "vendor/glad/gl.h"
+#define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -173,6 +175,11 @@ int32_t rf_open(const uint8_t *title, size_t title_length, int32_t width, int32_
         return -2;
     }
     glfwMakeContextCurrent(window);
+    if (!gladLoadGL(glfwGetProcAddress)) {
+        glfwDestroyWindow(window);
+        window = NULL;
+        return -2;
+    }
     glfwSwapInterval(1);
     glfwSetCursorPosCallback(window, on_cursor);
     glfwSetScrollCallback(window, on_scroll);
@@ -343,7 +350,10 @@ void rf_draw(int32_t handle, const float *u, size_t count) {
     glUseProgram(program);
     glUniformMatrix4fv(u_mvp, 1, GL_FALSE, u);
     glUniformMatrix3fv(u_normal, 1, GL_FALSE, u + 16);
-    glUniform1f(u_point_size, u[25]);
+    float scale = 1.0f, unused = 1.0f;
+    /* sizes are in screen units: high density screens have several pixels in each */
+    if (!offscreen) glfwGetWindowContentScale(window, &scale, &unused);
+    glUniform1f(u_point_size, u[25] * scale);
     glUniform1i(u_lit, u[26] > 0.5f);
     glUniform1i(u_points, m->mode == GL_POINTS);
     glUniform1i(u_flat, u[28] > 0.5f);

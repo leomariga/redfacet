@@ -23,3 +23,45 @@ jobs:
       - run: make test
       # renders every picture, which exercises the viewer and OpenGL off screen
       - run: make media
+
+  # Type checks, tests and a full build of the viewer, which compiles and links its C layer.
+  # The hosted machines have no usable GPU, so nothing is drawn.
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: brew install glfw
+      - name: Install Blood
+        run: |
+          curl -fsSL -o install.sh https://raw.githubusercontent.com/anomalyco/blood/c3b7430d145ebedb7248e0b92a86780d14c8c211/tools/install/install.sh
+          echo "29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251  install.sh" | shasum -a 256 -c -
+          sh install.sh --version 0.0.28
+          rm install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood test
+      - run: blood build examples.viewer.main -o build/viewer
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          $base = "https://github.com/anomalyco/blood/releases/download/v0.0.28"
+          $zip = "blood-0.0.28-windows-x86_64.zip"
+          Invoke-WebRequest "$base/$zip" -OutFile "$env:RUNNER_TEMP\$zip"
+          Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile "$env:RUNNER_TEMP\SHA256SUMS.txt"
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install.ps1"
+          pwsh -File "$env:RUNNER_TEMP\install.ps1" -ArchivePath "$env:RUNNER_TEMP\$zip" -ChecksumsPath "$env:RUNNER_TEMP\SHA256SUMS.txt" -ExpectedSha256 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
+          "$env:RUNNER_TEMP\blood\bin" >> $env:GITHUB_PATH
+      - run: blood check
+      - run: blood test
+      - run: blood build examples.viewer.main -o build/viewer.exe
