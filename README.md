@@ -29,7 +29,9 @@ layer is C.
 
 🧪 Same input files · ⏱️ median of 5 runs · ✅ results checked against a reference · 🖥️ 2 vCPUs
 
-[**All 44 operations, versions and method →**](docs/benchmarks.md) · reproduce with `make bench`
+⚖️ Poisson reconstruction is faster but **less accurate** than Open3D's (mean error 0.0018 vs 0.0003 on a torus of tube radius 0.6)
+
+[**All 47 operations, versions and method →**](docs/benchmarks.md) · reproduce with `make bench`
 
 </div>
 
@@ -44,6 +46,8 @@ layer is C.
 | ![Farthest point sampling, step by step](docs/media/farthest.gif) | ![Voxel downsampling, step by step](docs/media/voxels.gif) |
 | **Quadric decimation**<br><sub>Garland & Heckbert, 1997</sub> | **Taubin smoothing**<br><sub>Taubin, 1995</sub> |
 | ![Quadric decimation, step by step](docs/media/decimation.gif) | ![Taubin smoothing, step by step](docs/media/smoothing.gif) |
+| **Global registration** (FPFH + RANSAC)<br><sub>Rusu et al., 2009</sub> | **Poisson surface reconstruction**<br><sub>Kazhdan et al., 2006</sub> |
+| ![Global registration, step by step](docs/media/global.gif) | ![Poisson reconstruction, step by step](docs/media/poisson.gif) |
 
 ## 🚀 Quick start
 
@@ -112,7 +116,8 @@ blood run --release app.main
 | 📂 **Files** | PLY · PCD · XYZ · PTS · OBJ · STL · OFF |
 | ☁️ **Point clouds** | downsampling · normals · outlier removal · DBSCAN · RANSAC · distances · bounding boxes |
 | 🔺 **Meshes** | primitives · smoothing · subdivision · decimation · sampling · topology checks · cleanup |
-| 🎯 **Search and alignment** | k-d tree · ICP point-to-point and point-to-plane |
+| 🎯 **Search and alignment** | k-d tree · ICP point-to-point and point-to-plane · FPFH global registration |
+| 🏗️ **Reconstruction** | Poisson surface reconstruction |
 | 🧊 **Also** | voxel grids · line sets |
 | 🖼️ **Viewer** | interactive window · off-screen PNG rendering |
 
@@ -150,8 +155,7 @@ renderer.close()
 ## 🗺️ Roadmap
 
 - [ ] Viewer verified on real macOS and Windows machines
-- [ ] Global registration
-- [ ] Surface reconstruction
+- [ ] Adaptive (octree) Poisson reconstruction and ball pivoting
 - [ ] RGB-D and TSDF integration
 - [ ] Ray queries, materials and textures
 

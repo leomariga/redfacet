@@ -184,6 +184,53 @@ def more():
     bench("weld_vertices", "Open3D", lambda m: m.remove_duplicated_vertices(), count_v, setup=copy(soup))
 
 
+def reconstruction_and_matching():
+    reg = o3d.pipelines.registration
+    near = o3d.geometry.KDTreeSearchParamHybrid(0.3, 100)
+
+    def prepared(name, centre):
+        c = cloud(name)
+        c.estimate_normals(o3d.geometry.KDTreeSearchParamKNN(20))
+        c.orient_normals_towards_camera_location(centre)
+        return c
+
+    # normals point towards the middle of each shape, which moved with it
+    source = prepared("match_source", np.array([2.0, -1.0, 0.5]))
+    target = prepared("match_target", np.zeros(3))
+    bench("fpfh", "Open3D", lambda: reg.compute_fpfh_feature(target, near),
+          lambda f: float((np.asarray(f.data) ** 2).mean()))
+    fs, ft = reg.compute_fpfh_feature(source, near), reg.compute_fpfh_feature(target, near)
+
+    def match():
+        return reg.registration_ransac_based_on_feature_matching(
+            source, target, fs, ft, True, 0.1, reg.TransformationEstimationPointToPoint(False), 3,
+            [reg.CorrespondenceCheckerBasedOnEdgeLength(0.9), reg.CorrespondenceCheckerBasedOnDistance(0.1)],
+            reg.RANSACConvergenceCriteria(100000, 0.999))
+
+    bench("global_registration", "Open3D", match, lambda r: rotation_error(r.transformation))
+
+    torus = o3d.io.read_point_cloud(f"{D}/torus_50k.ply")
+    bench("poisson", "Open3D",
+          lambda: o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(torus, depth=7)[0],
+          lambda m: torus_error(np.asarray(m.vertices)), reps=3)
+
+
+def rotation_error(found):
+    """Degrees between the found motion and the one that undoes what data.py did."""
+    axis = np.array([0.3, 1.0, 0.4]) / np.linalg.norm([0.3, 1.0, 0.4])
+    k = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+    turn = np.eye(3) + np.sin(2.2) * k + (1 - np.cos(2.2)) * k @ k
+    cos = (np.trace(np.asarray(found)[:3, :3] @ turn) - 1) / 2
+    return float(np.degrees(np.arccos(np.clip(cos, -1, 1))))
+
+
+def torus_error(v):
+    """Mean distance of the vertices to the true torus."""
+    ring = np.hypot(v[:, 0], v[:, 1]) - 2
+    return float(np.abs(np.hypot(ring, v[:, 2]) - 0.6).mean())
+
+
 if __name__ == "__main__":
     main()
     more()
+    reconstruction_and_matching()

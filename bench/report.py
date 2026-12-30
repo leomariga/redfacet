@@ -56,6 +56,9 @@ OPS = {
     "midpoint_subdivision": ("Midpoint subdivision", "100k triangles", 1e-4),
     "vertex_clustering": ("Vertex clustering simplification", "100k triangles", 0.002),
     "weld_vertices": ("Merge duplicated vertices", "300k vertices", 0),
+    "fpfh": ("FPFH features", "5k points", 0.05),
+    "global_registration": ("Global registration (matching + RANSAC)", "5k points", None),
+    "poisson": ("Poisson reconstruction, depth 7", "50k points", None),
 }
 INK, MUTED, SURFACE, GRID = "#1f2328", "#59636e", "#ffffff", "#e4e7eb"
 FASTER, SLOWER = "#cc2f49", "#8b929c"
@@ -77,14 +80,15 @@ PANELS = [
     ("vertex_normals", "Vertex normals"), ("statistical_outliers", "Outlier removal"),
     ("voxel_downsample", "Voxel downsampling"), ("ransac_plane", "RANSAC plane"),
     ("loop_subdivision", "Loop subdivision"), ("poisson_disk", "Poisson disk sampling"),
-    ("taubin_smoothing", "Taubin smoothing"), ("knn", "Nearest neighbours"), ("decimation", "Mesh decimation"),
+    ("taubin_smoothing", "Taubin smoothing"), ("fpfh", "FPFH features"),
+    ("global_registration", "Global registration"), ("poisson", "Poisson (less accurate)"), ("knn", "Nearest neighbours"), ("decimation", "Mesh decimation"),
 ]
 
 
 def panels(times, found):
     """Small multiples: the time of every library in each of the main operations."""
     plt.rcParams.update({"font.family": "DejaVu Sans", "text.color": INK})
-    fig, axes = plt.subplots(4, 3, figsize=(10, 9.6), dpi=170)
+    fig, axes = plt.subplots(5, 3, figsize=(10, 12), dpi=170)
     fig.patch.set_facecolor(SURFACE)
     for ax, (op, title) in zip(axes.flat, PANELS):
         rows = dict(found[op])
@@ -221,6 +225,11 @@ def main():
         "nearly all of them separate. The triangle counts match.",
         "- PCD is written with 32-bit coordinates on both sides, as Open3D does. redfacet's default writer "
         "keeps 64 bits, a file twice the size.",
+        "- Global registration and reconstruction are judged by how good the answer is: rotation error "
+        f"{checks['global_registration']['redfacet']:.2f} degrees (Open3D {checks['global_registration']['Open3D']:.2f}), "
+        f"mean distance of the surface to the true torus {checks['poisson']['redfacet']:.4f} "
+        f"(Open3D {checks['poisson']['Open3D']:.4f}). Poisson is solved differently: redfacet uses a regular "
+        "grid, Open3D an adaptive octree, which needs less memory at high resolution.",
         "- File reading times include the operating system cache, not the disk.",
         "- A machine with more cores would change the ratios: run `make bench` on yours.", "",
     ]

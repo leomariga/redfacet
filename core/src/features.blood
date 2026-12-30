@@ -1,0 +1,142 @@
+namespace redfacet
+
+/// The length of one FPFH descriptor: three histograms of eleven bins.
+const FPFH_SIZE: u64 = 33
+
+/// One descriptor per point, `FPFH_SIZE` numbers each: those of point `i` start at `i * 33`.
+pub struct Features {
+    pub values: Vec<f32>
+}
+
+pub fn Features.len(f: Features) -> u64 { f.values.len() / FPFH_SIZE }
+
+/// The Fast Point Feature Histogram of every point (Rusu et al., 2009): how the normals around a
+/// point turn relative to each other. Points on similar shapes get similar descriptors, whatever
+/// the pose of the cloud. Needs normals.
+pub fn compute_fpfh(cloud: PointCloud, how: Search) -> Features needs { std.tasks.Tasks } fails { Error } {
+    if !cloud.has_normals() { fail .InvalidArgument { message: "FPFH needs normals (see estimate_normals)" } }
+    let n = cloud.len()
+    let tree = KdTree.new(cloud.points.view_of())
+    let around: Vec<Vec<Neighbor>> = []
+    for i in 0u64..n {
+        let near: Vec<Neighbor> = []
+        tree.search_into(cloud.points[i], how, mut near)
+        around.push(near)
+    }
+    // first pass: the histograms of each point against its own neighbours
+    let single: Vec<f64> = Vec.filled(n * FPFH_SIZE, 0.0)
+    std.tasks.par_for_chunks_mut(mut single.items.slice_mut(0u64, n * FPFH_SIZE), FPFH_SIZE, { (i: u64, mut own: [f64]) -> () =>
+        let count = around[i].len()
+        if count > 1u64 {
+            let step = 100.0 / (count - 1u64).to_f64()
+            for k in 1u64..count {
+                let j = around[i][k].index.to_u64()
+                let angles = pair_angles(cloud.points[i], cloud.normals[i], cloud.points[j], cloud.normals[j])
+                own[bin((angles.0 + std.f64.PI) / (2.0 * std.f64.PI))] += step
+                own[11u64 + bin((angles.1 + 1.0) * 0.5)] += step
+                own[22u64 + bin((angles.2 + 1.0) * 0.5)] += step
+            }
+        }
+    })
+    // second pass: add the neighbours' histograms, the closer ones weighing more
+    let values: Vec<f32> = Vec.filled(n * FPFH_SIZE, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut values.items.slice_mut(0u64, n * FPFH_SIZE), FPFH_SIZE, { (i: u64, mut out: [f32]) -> () =>
+        let sum: [f64; 33] = [0.0; 33]
+        let total: [f64; 3] = [0.0, 0.0, 0.0]
+        for k in 1u64..around[i].len() {
+            let nb = around[i][k]
+            if nb.distance_sq == 0.0 { continue }
+            let base = nb.index.to_u64() * FPFH_SIZE
+            for b in 0u64..FPFH_SIZE {
+                let v = single[base + b] / nb.distance_sq
+                sum[b] += v
+                total[b / 11u64] += v
+            }
+        }
+        for b in 0u64..FPFH_SIZE {
+            let scale = if total[b / 11u64] != 0.0 { 100.0 / total[b / 11u64] } else { 0.0 }
+            out[b] = (sum[b] * scale + single[i * FPFH_SIZE + b]).to_f32()
+        }
+    })
+    Features { values }
+}
+
+priv fn bin(t: f64) -> u64 {
+    let b = (t * 11.0).floor()
+    if !(b > 0.0) { 0u64 } else if b > 10.0 { 10u64 } else { b.to_u64() }
+}
+
+// The three angles between the frames of two oriented points.
+priv fn pair_angles(p1: math.DVec3, n1: math.DVec3, p2: math.DVec3, n2: math.DVec3) -> (f64, f64, f64) {
+    let d = p2.sub(p1)
+    let length = d.length()
+    if length == 0.0 { return (0.0, 0.0, 0.0) }
+    let first = n1.dot(d) / length
+    let second = n2.dot(d) / length
+    // the point whose normal is closer to the line between them is the source
+    let swap = first.abs() < second.abs()
+    let a = if swap { n2 } else { n1 }
+    let b = if swap { n1 } else { n2 }
+    let line = if swap { d.scale(-1.0) } else { d }
+    let third = if swap { -second } else { first }
+    let v = line.cross(a)
+    let size = v.length()
+    if size == 0.0 { return (0.0, 0.0, 0.0) }
+    let v = v.scale(1.0 / size)
+    let w = a.cross(v)
+    (std.f64.atan2(w.dot(b), a.dot(b)), v.dot(b), third)
+}
+
+// For every row of `from`, the index of the most similar row of `to`.
+priv fn nearest_rows(from: [f32], to: [f32]) -> Vec<u32> needs { std.tasks.Tasks } {
+    let count = from.len() / FPFH_SIZE
+    let out: Vec<u32> = Vec.filled(count, 0u32)
+    let rows = to.len() / FPFH_SIZE
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0u64, count), 1u64, { (i: u64, mut best: [u32]) -> () =>
+        let at = i * FPFH_SIZE
+        let a = std.simd.f32x8.load_slice(from, at)
+        let b = std.simd.f32x8.load_slice(from, at + 8u64)
+        let c = std.simd.f32x8.load_slice(from, at + 16u64)
+        let d = std.simd.f32x8.load_slice(from, at + 24u64)
+        let last = from[at + 32u64]
+        let least = 3.4e38f32
+        for j in 0u64..rows {
+            let row = j * FPFH_SIZE
+            let e = std.simd.f32x8.sub(a, std.simd.f32x8.load_slice(to, row))
+            let f = std.simd.f32x8.sub(b, std.simd.f32x8.load_slice(to, row + 8u64))
+            let g = std.simd.f32x8.sub(c, std.simd.f32x8.load_slice(to, row + 16u64))
+            let h = std.simd.f32x8.sub(d, std.simd.f32x8.load_slice(to, row + 24u64))
+            let squares = std.simd.f32x8.add(
+                std.simd.f32x8.add(std.simd.f32x8.mul(e, e), std.simd.f32x8.mul(f, f)),
+                std.simd.f32x8.add(std.simd.f32x8.mul(g, g), std.simd.f32x8.mul(h, h)),
+            )
+            let rest = last - to[row + 32u64]
+            let distance = std.simd.f32x8.reduce_add(squares) + rest * rest
+            if distance < least {
+                least = distance
+                best[0u64] = j.to_u32()
+            }
+        }
+    })
+    out
+}
+
+/// Pairs of (source index, target index) with similar descriptors. With `mutual`, only pairs where
+/// each is the other's best match are kept, which removes most wrong ones.
+pub fn match_features(source: Features, target: Features, mutual: bool) -> Vec<[u32; 2]> needs { std.tasks.Tasks } fails { Error } {
+    if source.len() == 0u64 || target.len() == 0u64 { fail .InvalidArgument { message: "both sides need features" } }
+    let forward = nearest_rows(source.values.view_of(), target.values.view_of())
+    let pairs: Vec<[u32; 2]> = []
+    if mutual {
+        let back = nearest_rows(target.values.view_of(), source.values.view_of())
+        for i in 0u64..forward.len() {
+            if back[forward[i].to_u64()].to_u64() == i { pairs.push([i.to_u32(), forward[i]]) }
+        }
+    }
+    // too few mutual pairs to work with: fall back to every best match
+    if pairs.len() < 10u64 {
+        pairs.clear()
+        for i in 0u64..forward.len() { pairs.push([i.to_u32(), forward[i]]) }
+    }
+    pairs
+}

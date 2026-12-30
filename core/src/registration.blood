@@ -97,7 +97,7 @@ pub fn registration_icp(source: PointCloud, target: PointCloud, max_distance: f6
 
 // The rigid motion that best moves the paired source points onto their targets (Horn's method:
 // the rotation is the eigenvector of a 4x4 matrix built from the cross covariance).
-priv fn fit_rigid(source: PointCloud, target: PointCloud, r: Registration) -> Option<math.DMat4> {
+fn fit_rigid(source: PointCloud, target: PointCloud, r: Registration) -> Option<math.DMat4> {
     let n = r.correspondences.len().to_f64()
     let from = vec3(0.0, 0.0, 0.0)
     let to = vec3(0.0, 0.0, 0.0)

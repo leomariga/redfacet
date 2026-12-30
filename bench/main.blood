@@ -462,6 +462,66 @@ priv fn more_meshes() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoErro
     wv.report("weld_vertices", check)
 }
 
+priv fn matching() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { redfacet.Error, std.sys.IoError } {
+    let source = redfacet.read_point_cloud(path("match_source.ply"))?
+    let target = redfacet.read_point_cloud(path("match_target.ply"))?
+    source.estimate_normals(.Knn { k: 20u64 })
+    source.orient_normals_towards(redfacet.vec3(2.0, -1.0, 0.5))?
+    target.estimate_normals(.Knn { k: 20u64 })
+    target.orient_normals_towards(redfacet.vec3(0.0, 0.0, 0.0))?
+    let near = redfacet.Search.Hybrid { radius: 0.3, max_nn: 100u64 }
+
+    let t = Timer.new()
+    let check = 0.0
+    for _ in 0u64..6u64 {
+        t.start()
+        let f = redfacet.compute_fpfh(target, near)?
+        t.stop()
+        let sum = 0.0
+        for v in f.values { sum += v.to_f64() * v.to_f64() }
+        check = sum / f.values.len().to_f64()
+    }
+    t.report("fpfh", check)
+
+    let fs = redfacet.compute_fpfh(source, near)?
+    let ft = redfacet.compute_fpfh(target, near)?
+    let axis = redfacet.vec3(0.3, 1.0, 0.4).normalize_or_zero()
+    let turn = math.DMat3.from_axis_angle(axis, 2.2)
+    let m = Timer.new()
+    let error = 0.0
+    for _ in 0u64..6u64 {
+        m.start()
+        let pairs = redfacet.match_features(fs, ft, true)?
+        let found = redfacet.registration_ransac(source, target, pairs.view_of(), redfacet.RansacOptions { max_distance: 0.1 })?
+        m.stop()
+        // the answer should undo the turn: their product is the identity
+        let trace = 0.0
+        for unit in [redfacet.vec3(1.0, 0.0, 0.0), redfacet.vec3(0.0, 1.0, 0.0), redfacet.vec3(0.0, 0.0, 1.0)] {
+            let moved = turn.mul_vec3(unit)
+            let back = found.transformation.transform_point3(moved).sub(found.transformation.transform_point3(redfacet.vec3(0.0, 0.0, 0.0)))
+            trace += back.dot(unit)
+        }
+        error = std.f64.acos(std.f64.min(std.f64.max((trace - 1.0) * 0.5, -1.0), 1.0)) * 180.0 / std.f64.PI
+    }
+    m.report("global_registration", error)
+
+    let torus = redfacet.read_point_cloud(path("torus_50k.ply"))?
+    let p = Timer.new()
+    let off = 0.0
+    for _ in 0u64..4u64 {
+        p.start()
+        let got = redfacet.reconstruct_poisson(torus, redfacet.PoissonOptions { depth: 7u64 })?
+        p.stop()
+        let sum = 0.0
+        for v in got.mesh.vertices {
+            let ring = (v.x * v.x + v.y * v.y).sqrt() - 2.0
+            sum += ((ring * ring + v.z * v.z).sqrt() - 0.6).abs()
+        }
+        off = sum / got.mesh.vertices.len().to_f64()
+    }
+    p.report("poisson", off)
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let status = try {
@@ -471,6 +531,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
             more_files()?
             more_clouds()?
             more_meshes()?
+            matching()?
             0u8
         } catch {
             redfacet.Error.InvalidArgument { message } => { std.sys.Stdio.eprintln(message); 1u8 }

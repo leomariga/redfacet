@@ -358,6 +358,134 @@ priv fn normals() needs { viz.Gpu, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } 
     film.finish(10u64)?
 }
 
+// a ball with three horns of different lengths, so that only one alignment looks right
+priv fn horned(seed: u64) -> redfacet.PointCloud fails { redfacet.Error } {
+    let m = redfacet.TriangleMesh.sphere(1.0, 80u64)
+    for p in mut m.vertices {
+        let bump = 1.5 * std.f64.exp(-14.0 * p.distance_sq(redfacet.vec3(1.0, 0.0, 0.0))) +
+            0.95 * std.f64.exp(-16.0 * p.distance_sq(redfacet.vec3(0.0, 1.0, 0.0))) +
+            0.55 * std.f64.exp(-18.0 * p.distance_sq(redfacet.vec3(-0.5, -0.3, 0.81)))
+        p = p.scale(0.75 * (1.0 + bump))
+    }
+    m.sample_points_uniformly(5000u64, seed)?
+}
+
+// Global registration: points with similar descriptors are paired, then RANSAC looks for the
+// motion most pairs agree with, and ICP polishes it. The same random numbers as
+// `registration_ransac` with seed 3.
+priv fn global() needs { viz.Gpu, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { viz.Error, std.sys.IoError, image.Error, redfacet.Error } {
+    let target = horned(1u64)?
+    target.estimate_normals(.Knn { k: 20u64 })
+    target.orient_normals_towards(redfacet.vec3(0.0, 0.0, 0.0))?
+    let source = horned(2u64)?
+    let turn = math.DMat3.from_axis_angle(redfacet.vec3(0.3, 1.0, 0.4).normalize_or_zero(), 2.4)
+    let away = redfacet.vec3(4.2, 0.2, 0.0)
+    source.transform(math.DMat4.from_mat3_translation(turn, away))
+    source.estimate_normals(.Knn { k: 20u64 })
+    source.orient_normals_towards(away)?
+    let pairs = redfacet.match_features(
+        redfacet.compute_fpfh(source, .Radius { radius: 0.35 })?,
+        redfacet.compute_fpfh(target, .Radius { radius: 0.35 })?,
+        true,
+    )?
+    let first = target.clone()
+    first.paint_uniform_color(redfacet.vec3(0.45, 0.50, 0.66))
+    let second = source.clone()
+    second.paint_uniform_color(ruby())
+    let both = first.bounds()
+    let box = redfacet.Aabb { min: both.min, max: redfacet.vec3(source.bounds().max.x, both.max.y, both.max.z) }
+    let film = Film.new("global", view(box, 0.25, 0.3, 0.75))?
+    film.shot([.Cloud(first.clone()), .Cloud(second.clone())], viz.Style {}, "two scans of one shape, in unrelated poses", 10u64)?
+    let links = redfacet.LineSet { points: [], lines: [], colors: [] }
+    let stride = std.num.max(pairs.len() / 70u64, 1u64)
+    let k = 0u64
+    while k < pairs.len() {
+        let base = links.points.len().to_u32()
+        links.points.push(source.points[pairs[k][0].to_u64()])
+        links.points.push(target.points[pairs[k][1].to_u64()])
+        links.lines.push([base, base + 1u32])
+        links.colors.push(gold())
+        k += stride
+    }
+    let count_pairs = pairs.len()
+    film.shot([.Cloud(first.clone()), .Cloud(second.clone()), .Lines(links)], viz.Style {}, "$count_pairs pairs with similar descriptors, many wrong", 16u64)?
+    let rng = redfacet.Rng.new(3u64)
+    let n = pairs.len()
+    let best = 0u64
+    let best_motion = math.DMat4.from_translation(redfacet.vec3(0.0, 0.0, 0.0))
+    let trials = 0u64
+    let shown = 0u64
+    while trials < 4000u64 {
+        let sample: [[u32; 2]; 3] = [pairs[rng.below(n)], pairs[rng.below(n)], pairs[rng.below(n)]]
+        let alike = true
+        for e in 0u64..3u64 {
+            let p = sample[e]
+            let q = sample[(e + 1u64) % 3u64]
+            let s = source.points[p[0].to_u64()].distance(source.points[q[0].to_u64()])
+            let t = target.points[p[1].to_u64()].distance(target.points[q[1].to_u64()])
+            if !(s > 0.0 && s >= t * 0.9 && t >= s * 0.9) { alike = false }
+        }
+        if !alike { continue }
+        let .Some(motion) = redfacet.rigid_from_pairs(source, target, sample) else { continue }
+        trials += 1u64
+        let count = 0u64
+        for p in pairs {
+            if motion.transform_point3(source.points[p[0].to_u64()]).distance(target.points[p[1].to_u64()]) <= 0.12 { count += 1u64 }
+        }
+        let better = count > best
+        if better {
+            best = count
+            best_motion = motion.clone()
+        }
+        if better || (trials % 150u64 == 0u64 && shown < 24u64) {
+            let moved = second.clone()
+            moved.transform(motion)
+            let note = if better { "new best!" } else { "best so far: $best" }
+            film.shot([.Cloud(first.clone()), .Cloud(moved)], viz.Style {}, "trial $trials: $count pairs agree   $note", if better { 8u64 } else { 2u64 })?
+            shown += 1u64
+        }
+    }
+    let pose = best_motion
+    for step in 0u64..12u64 {
+        let moved = second.clone()
+        moved.transform(pose)
+        let note = if step == 0u64 { "best RANSAC motion" } else { "then ICP, iteration $step" }
+        film.shot([.Cloud(first.clone()), .Cloud(moved)], viz.Style {}, note, if step == 0u64 { 10u64 } else if step == 11u64 { 18u64 } else { 2u64 })?
+        let found = redfacet.registration_icp(source, target, 0.2, pose, .PointToPlane, redfacet.IcpCriteria { max_iteration: 1u64 })?
+        pose = found.transformation.clone()
+    }
+    film.finish(9u64)?
+}
+
+// Poisson reconstruction, on finer and finer grids.
+priv fn poisson() needs { viz.Gpu, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { viz.Error, std.sys.IoError, image.Error, redfacet.Error } {
+    let cloud = knot(300u64, 40u64).sample_points_uniformly(9000u64, 8u64)?
+    let points = cloud.clone()
+    points.paint_uniform_color(redfacet.vec3(0.45, 0.50, 0.66))
+    let film = Film.new("poisson", view(cloud.bounds(), 0.0, 0.45, 0.6))?
+    film.shot([.Cloud(points.clone())], viz.Style { lighting: false }, "9000 points with normals", 12u64)?
+    for depth in 4u64..8u64 {
+        let got = redfacet.reconstruct_poisson(cloud, redfacet.PoissonOptions { depth })?
+        let cells = 1u64 << depth.to_u32()
+        let count = got.mesh.triangles.len()
+        let part = got.mesh.clone()
+        part.paint_uniform_color(ruby())
+        // sweep the new surface in over the points
+        let box = cloud.bounds()
+        for step in 1u64..9u64 {
+            let cut = box.min.x - 0.2 + (box.extent().x + 0.4) * step.to_f64() / 8.0
+            let keep: Vec<u32> = []
+            for i in 0u64..points.len() {
+                if points.points[i].x > cut { keep.push(i.to_u32()) }
+            }
+            let piece = part.crop(redfacet.Aabb { min: box.min.sub(redfacet.vec3(1.0, 1.0, 1.0)), max: redfacet.vec3(cut, box.max.y + 1.0, box.max.z + 1.0) })
+            film.shot([.Cloud(points.select_by_index(keep.view_of(), false)), .Mesh(piece)], viz.Style { lighting: true }, "grid of $cells cells a side: $count triangles", 1u64)?
+        }
+        film.shot([.Mesh(part)], viz.Style {}, "grid of $cells cells a side: $count triangles", if depth == 7u64 { 20u64 } else { 8u64 })?
+    }
+    film.finish(10u64)?
+}
+
 priv fn run() needs { viz.Gpu, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { viz.Error, std.sys.IoError, image.Error, redfacet.Error } {
     ransac()?
     dbscan()?
@@ -367,6 +495,8 @@ priv fn run() needs { viz.Gpu, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fail
     smoothing()?
     voxels()?
     normals()?
+    global()?
+    poisson()?
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } {

@@ -1,0 +1,52 @@
+namespace redfacet
+
+// a shape with no symmetry, so that only one alignment is right
+priv fn lumpy(seed: u64) -> PointCloud fails { Error } {
+    let a = TriangleMesh.sphere(1.0, 40u64)
+    for p in mut a.vertices {
+        let bump = 0.35 * std.f64.exp(-6.0 * p.distance_sq(vec3(1.0, 0.2, 0.3))) + 0.25 * std.f64.exp(-9.0 * p.distance_sq(vec3(-0.3, 1.0, -0.2)))
+        p = vec3(p.x * 1.4, p.y * 0.9, p.z * 0.7).scale(1.0 + bump)
+    }
+    a.sample_points_uniformly(2500u64, seed)?
+}
+
+test "global registration recovers a large motion" {
+    provide { std.tasks.PoolTasks } {
+        let target = lumpy(1u64)?
+        target.estimate_normals(.Knn { k: 20u64 })
+        target.orient_normals_towards(vec3(0.0, 0.0, 0.0))?
+        let source = lumpy(2u64)?
+        let turn = math.DMat3.from_axis_angle(vec3(0.3, 1.0, 0.4).normalize_or_zero(), 2.2)
+        let motion = math.DMat4.from_mat3_translation(turn, vec3(2.0, -1.0, 0.5))
+        source.transform(motion)
+        source.estimate_normals(.Knn { k: 20u64 })
+        source.orient_normals_towards(motion.transform_point3(vec3(0.0, 0.0, 0.0)))?
+        let fs = compute_fpfh(source, .Radius { radius: 0.4 })?
+        let ft = compute_fpfh(target, .Radius { radius: 0.4 })?
+        let pairs = match_features(fs, ft, true)?
+        let found = registration_ransac(source, target, pairs.view_of(), RansacOptions { max_distance: 0.15 })?
+        // applying the answer after the motion must give back (nearly) the identity
+        for p in [vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)] {
+            let back = found.transformation.transform_point3(motion.transform_point3(p))
+            assert back.distance(p) < 0.12
+        }
+        assert found.fitness > 0.9
+    }
+}
+
+test "poisson reconstruction of a sphere is closed and close to the sphere" {
+    provide { std.tasks.PoolTasks } {
+        let ball = TriangleMesh.sphere(1.0, 30u64)
+        ball.compute_vertex_normals()
+        let cloud = ball.sample_points_uniformly(4000u64, 3u64)?
+        cloud.normals = [p.normalize_or_zero() for p in cloud.points]
+        let got = reconstruct_poisson(cloud, PoissonOptions { depth: 5u64 })?
+        let m = got.mesh
+        assert m.triangles.len() > 1000u64
+        assert got.densities.len() == m.vertices.len()
+        assert m.is_watertight()
+        for v in m.vertices { assert (v.length() - 1.0).abs() < 0.08 }
+        // faces look outwards, so the volume is positive
+        assert (m.volume()? - 4.18879).abs() < 0.3
+    }
+}

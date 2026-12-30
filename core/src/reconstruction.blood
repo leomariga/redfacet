@@ -1,0 +1,321 @@
+namespace redfacet
+
+/// How `reconstruct_poisson` works.
+pub struct PoissonOptions {
+    /// The finest grid has `2^depth` cells along the longest side; from 4 to 8.
+    pub depth: u64 = 7
+    /// The empty border around the cloud, as a share of its size.
+    pub padding: f64 = 0.15
+    /// Multigrid cycles of the solver; fewer give a rougher answer.
+    pub cycles: u64 = 3
+}
+
+/// A reconstructed surface and, for each vertex, how many input points support it (useful to trim
+/// the parts the data does not cover).
+pub struct Reconstruction {
+    pub mesh: TriangleMesh
+    pub densities: Vec<f64>
+}
+
+// A cubic grid of nodes over the cloud.
+@derive(Copy)
+priv struct Grid {
+    origin: math.DVec3
+    step: f64
+    side: u64
+}
+
+priv fn Grid.at(g: Grid, x: u64, y: u64, z: u64) -> u64 { (z * g.side + y) * g.side + x }
+
+// The eight nodes around `p` and the share of each.
+priv fn Grid.around(g: Grid, p: math.DVec3) -> ([u64; 8], [f32; 8]) {
+    let q = p.sub(g.origin).scale(1.0 / g.step)
+    let top = g.side - 2u64
+    let x = std.num.min(q.x.floor().to_u64(), top)
+    let y = std.num.min(q.y.floor().to_u64(), top)
+    let z = std.num.min(q.z.floor().to_u64(), top)
+    let fx = (q.x - x.to_f64()).to_f32()
+    let fy = (q.y - y.to_f64()).to_f32()
+    let fz = (q.z - z.to_f64()).to_f32()
+    let nodes: [u64; 8] = [0u64; 8]
+    let weights: [f32; 8] = [0.0f32; 8]
+    for c in 0u64..8u64 {
+        let dx = c & 1u64
+        let dy = (c >> 1u32) & 1u64
+        let dz = c >> 2u32
+        nodes[c] = g.at(x + dx, y + dy, z + dz)
+        weights[c] = (if dx == 1u64 { fx } else { 1.0f32 - fx }) * (if dy == 1u64 { fy } else { 1.0f32 - fy }) * (if dz == 1u64 { fz } else { 1.0f32 - fz })
+    }
+    (nodes, weights)
+}
+
+priv fn Grid.sample(g: Grid, field: [f32], p: math.DVec3) -> f32 {
+    let around = g.around(p)
+    let sum = 0.0f32
+    for c in 0u64..8u64 { sum += field[around.0[c]] * around.1[c] }
+    sum
+}
+
+// How crowded the surroundings of each point are. Each normal is divided by it, so that parts
+// scanned more densely do not weigh more.
+priv fn support_at_points(g: Grid, cloud: PointCloud) -> Vec<f32> {
+    let total = g.side * g.side * g.side
+    let splat: Vec<f32> = Vec.filled(total, 0.0f32)
+    for p in cloud.points {
+        let around = g.around(p)
+        for c in 0u64..8u64 { splat[around.0[c]] += around.1[c] }
+    }
+    let out: Vec<f32> = Vec.with_capacity<f32>(cloud.len())
+    for p in cloud.points { out.push(g.sample(splat.view_of(), p)) }
+    out
+}
+
+// The average value of the field at the points, crowded ones weighing less.
+priv fn level_at_points(g: Grid, cloud: PointCloud, weight: [f32], field: [f32]) -> f32 {
+    let level = 0.0
+    let mass = 0.0
+    for i in 0u64..cloud.len() {
+        let w = 1.0 / weight[i].to_f64()
+        level += g.sample(field, cloud.points[i]).to_f64() * w
+        mass += w
+    }
+    (level / mass).to_f32()
+}
+
+// The right hand side of the Poisson equation: minus the divergence of the normals, spread onto
+// the grid.
+priv fn divergence(g: Grid, cloud: PointCloud, weight: [f32]) -> Vec<f32> {
+    let total = g.side * g.side * g.side
+    let out: Vec<f32> = Vec.filled(total, 0.0f32)
+    let strides: [u64; 3] = [1u64, g.side, g.side * g.side]
+    for axis in 0u64..3u64 {
+        let field: Vec<f32> = Vec.filled(total, 0.0f32)
+        for i in 0u64..cloud.len() {
+            let value = component(cloud.normals[i], axis.to_u8()).to_f32() / weight[i]
+            let around = g.around(cloud.points[i])
+            for c in 0u64..8u64 { field[around.0[c]] += value * around.1[c] }
+        }
+        let s = strides[axis]
+        for z in 1u64..g.side - 1u64 {
+            for y in 1u64..g.side - 1u64 {
+                for x in 1u64..g.side - 1u64 {
+                    let k = g.at(x, y, z)
+                    out[k] -= 0.5f32 * (field[k + s] - field[k - s])
+                }
+            }
+        }
+    }
+    out
+}
+
+// One Gauss-Seidel sweep for A x = b, where A is minus the Laplacian with zero on the border.
+// Nodes are visited in two colours, like the squares of a chessboard.
+priv fn smooth(side: u64, b: [f32], mut x: Vec<f32>) {
+    let plane = side * side
+    for colour in 0u64..2u64 {
+        for z in 1u64..side - 1u64 {
+            for y in 1u64..side - 1u64 {
+                let row = z * plane + y * side
+                let first = 1u64 + (z + y + 1u64 + colour) % 2u64
+                let k = row + first
+                while k < row + side - 1u64 {
+                    x[k] = (b[k] + x[k - 1u64] + x[k + 1u64] + x[k - side] + x[k + side] + x[k - plane] + x[k + plane]) * 0.16666667f32
+                    k += 2u64
+                }
+            }
+        }
+    }
+}
+
+// Multigrid V-cycle: smoothing removes the fine wrinkles of the error, and a grid with twice the
+// spacing takes care of the broad ones, recursively. `side` is a power of two plus one.
+priv fn cycle(side: u64, b: [f32], mut x: Vec<f32>) {
+    if side <= 5u64 {
+        for _ in 0u64..20u64 { smooth(side, b, mut x) }
+        return
+    }
+    smooth(side, b, mut x)
+    smooth(side, b, mut x)
+    let plane = side * side
+    let residual: Vec<f32> = Vec.filled(side * plane, 0.0f32)
+    for z in 1u64..side - 1u64 {
+        for y in 1u64..side - 1u64 {
+            for k in z * plane + y * side + 1u64..z * plane + y * side + side - 1u64 {
+                residual[k] = b[k] - (6.0f32 * x[k] - x[k - 1u64] - x[k + 1u64] - x[k - side] - x[k + side] - x[k - plane] - x[k + plane])
+            }
+        }
+    }
+    let half = (side - 1u64) / 2u64 + 1u64
+    let coarse: Vec<f32> = Vec.filled(half * half * half, 0.0f32)
+    let shares: [f32; 3] = [0.25, 0.5, 0.25]
+    for z in 1u64..half - 1u64 {
+        for y in 1u64..half - 1u64 {
+            for cx in 1u64..half - 1u64 {
+                let centre = (2u64 * z * side + 2u64 * y) * side + 2u64 * cx
+                let sum = 0.0f32
+                for dz in 0u64..3u64 {
+                    for dy in 0u64..3u64 {
+                        let k = centre + dz * plane + dy * side - plane - side
+                        sum += shares[dz] * shares[dy] * (0.25f32 * residual[k - 1u64] + 0.5f32 * residual[k] + 0.25f32 * residual[k + 1u64])
+                    }
+                }
+                // doubling the spacing makes the stencil four times as strong
+                coarse[(z * half + y) * half + cx] = 4.0f32 * sum
+            }
+        }
+    }
+    let correction: Vec<f32> = Vec.filled(half * half * half, 0.0f32)
+    cycle(half, coarse.view_of(), mut correction)
+    add_refined(half, correction.view_of(), mut x)
+    smooth(side, b, mut x)
+    smooth(side, b, mut x)
+}
+
+// Adds the values of a grid to the one with half its spacing, interpolating in between.
+priv fn add_refined(half: u64, coarse: [f32], mut fine: Vec<f32>) {
+    let side = 2u64 * half - 1u64
+    for z in 1u64..side - 1u64 {
+        for y in 1u64..side - 1u64 {
+            let z0 = z / 2u64
+            let z1 = (z + 1u64) / 2u64
+            let y0 = y / 2u64
+            let y1 = (y + 1u64) / 2u64
+            let a = (z0 * half + y0) * half
+            let b = (z0 * half + y1) * half
+            let c = (z1 * half + y0) * half
+            let d = (z1 * half + y1) * half
+            for x in 1u64..side - 1u64 {
+                let x0 = x / 2u64
+                let x1 = (x + 1u64) / 2u64
+                fine[(z * side + y) * side + x] += 0.125f32 * (coarse[a + x0] + coarse[a + x1] + coarse[b + x0] + coarse[b + x1] + coarse[c + x0] + coarse[c + x1] + coarse[d + x0] + coarse[d + x1])
+            }
+        }
+    }
+}
+
+/// A closed surface through a cloud whose normals point outwards: solves Poisson's equation for the
+/// function that is lower inside the shape than outside (Kazhdan et al., 2006), on a regular grid
+/// with multigrid, and extracts the level that passes through the points.
+pub fn reconstruct_poisson(cloud: PointCloud, options: PoissonOptions) -> Reconstruction fails { Error } {
+    if cloud.len() < 4u64 || !cloud.has_normals() {
+        fail .InvalidArgument { message: "reconstruction needs points with outward normals" }
+    }
+    if options.depth < 4u64 || options.depth > 8u64 { fail .InvalidArgument { message: "depth must be from 4 to 8" } }
+    if !(options.padding >= 0.05) { fail .InvalidArgument { message: "padding must be at least 0.05" } }
+    let box = cloud.bounds()
+    let width = box.max_extent() * (1.0 + 2.0 * options.padding)
+    if !(width > 0.0) { fail .InvalidArgument { message: "the cloud has no size" } }
+    let origin = box.center().sub(vec3(width * 0.5, width * 0.5, width * 0.5))
+
+    // measured on a coarse grid, where every point has neighbours
+    let coarse = Grid { origin, step: width / 32.0, side: 33u64 }
+    let weight = support_at_points(coarse, cloud)
+    let cells = 1u64 << options.depth.to_u32()
+    let grid = Grid { origin, step: width / cells.to_f64(), side: cells + 1u64 }
+    let b = divergence(grid, cloud, weight.view_of())
+    let solution: Vec<f32> = Vec.filled(grid.side * grid.side * grid.side, 0.0f32)
+    for _ in 0u64..options.cycles { cycle(grid.side, b.view_of(), mut solution) }
+    let iso = level_at_points(grid, cloud, weight.view_of(), solution.view_of())
+    let mesh = extract(grid, solution.view_of(), iso)
+
+    let support: Vec<f32> = Vec.filled(grid.side * grid.side * grid.side, 0.0f32)
+    for p in cloud.points {
+        let around = grid.around(p)
+        for c in 0u64..8u64 { support[around.0[c]] += around.1[c] }
+    }
+    let densities: Vec<f64> = Vec.with_capacity<f64>(mesh.vertices.len())
+    for v in mesh.vertices { densities.push(grid.sample(support.view_of(), v).to_f64()) }
+    mesh.compute_vertex_normals()
+    Reconstruction { mesh, densities }
+}
+
+// The surface where the field crosses `iso`: every cell is cut into six tetrahedra around its
+// diagonal (the same way everywhere, so neighbours meet exactly), and each gives up to two
+// triangles.
+priv fn extract(g: Grid, field: [f32], iso: f32) -> TriangleMesh {
+    let mesh = TriangleMesh {}
+    let made: Map<u64, u32> = Map.new<u64, u32>()
+    let steps: [u64; 8] = [0u64, 1u64, g.side, g.side + 1u64, g.side * g.side, g.side * g.side + 1u64, g.side * g.side + g.side, g.side * g.side + g.side + 1u64]
+    let tets: [[u64; 4]; 6] = [[0u64, 1u64, 3u64, 7u64], [0u64, 3u64, 2u64, 7u64], [0u64, 2u64, 6u64, 7u64], [0u64, 6u64, 4u64, 7u64], [0u64, 4u64, 5u64, 7u64], [0u64, 5u64, 1u64, 7u64]]
+    for z in 0u64..g.side - 1u64 {
+        for y in 0u64..g.side - 1u64 {
+            for x in 0u64..g.side - 1u64 {
+                let base = g.at(x, y, z)
+                let below = 0u64
+                for c in 0u64..8u64 {
+                    if field[base + steps[c]] < iso { below += 1u64 }
+                }
+                if below == 0u64 || below == 8u64 { continue }
+                for tet in tets {
+                    let inside: [u64; 4] = [0u64; 4]
+                    let outside: [u64; 4] = [0u64; 4]
+                    let ins = 0u64
+                    let outs = 0u64
+                    for corner in tet {
+                        let node = base + steps[corner]
+                        if field[node] < iso {
+                            inside[ins] = node
+                            ins += 1u64
+                        } else {
+                            outside[outs] = node
+                            outs += 1u64
+                        }
+                    }
+                    if ins == 0u64 || outs == 0u64 { continue }
+                    // from the inside corners towards the outside ones: the way faces must look
+                    let out = vec3(0.0, 0.0, 0.0)
+                    for k in 0u64..outs { out = out.add(position(g, outside[k]).scale(1.0 / outs.to_f64())) }
+                    for k in 0u64..ins { out = out.sub(position(g, inside[k]).scale(1.0 / ins.to_f64())) }
+                    if ins == 2u64 {
+                        let a = crossing(g, field, iso, inside[0u64], outside[0u64], mut mesh, mut made)
+                        let b = crossing(g, field, iso, inside[0u64], outside[1u64], mut mesh, mut made)
+                        let c = crossing(g, field, iso, inside[1u64], outside[1u64], mut mesh, mut made)
+                        let d = crossing(g, field, iso, inside[1u64], outside[0u64], mut mesh, mut made)
+                        face(mut mesh, a, b, c, out)
+                        face(mut mesh, a, c, d, out)
+                    } else {
+                        let lone = if ins == 1u64 { inside[0u64] } else { outside[0u64] }
+                        let ids: [u32; 3] = [0u32; 3]
+                        for k in 0u64..3u64 {
+                            let other = if ins == 1u64 { outside[k] } else { inside[k] }
+                            ids[k] = crossing(g, field, iso, lone, other, mut mesh, mut made)
+                        }
+                        face(mut mesh, ids[0u64], ids[1u64], ids[2u64], out)
+                    }
+                }
+            }
+        }
+    }
+    mesh
+}
+
+priv fn position(g: Grid, node: u64) -> math.DVec3 {
+    let x = node % g.side
+    let y = node / g.side % g.side
+    let z = node / (g.side * g.side)
+    g.origin.add(vec3(x.to_f64(), y.to_f64(), z.to_f64()).scale(g.step))
+}
+
+// The vertex where the surface crosses the edge from node `a` to node `b`, shared by every
+// tetrahedron around that edge.
+priv fn crossing(g: Grid, field: [f32], iso: f32, a: u64, b: u64, mut mesh: TriangleMesh, mut made: Map<u64, u32>) -> u32 {
+    let low = std.num.min(a, b)
+    let high = std.num.max(a, b)
+    let key = (low << 32u32) | high
+    if made.lookup(key) is .Some(id) { return id }
+    let fa = field[low].to_f64()
+    let fb = field[high].to_f64()
+    // never exactly on a node, so that no triangle collapses
+    let t = std.f64.min(std.f64.max((iso.to_f64() - fa) / (fb - fa), 0.001), 0.999)
+    let p = position(g, low)
+    let id = mesh.vertices.len().to_u32()
+    mesh.vertices.push(p.add(position(g, high).sub(p).scale(t)))
+    made.insert(key, id)
+    id
+}
+
+priv fn face(mut mesh: TriangleMesh, a: u32, b: u32, c: u32, out: math.DVec3) {
+    let p = mesh.vertices[a.to_u64()]
+    let normal = mesh.vertices[b.to_u64()].sub(p).cross(mesh.vertices[c.to_u64()].sub(p))
+    if normal.dot(out) >= 0.0 { mesh.triangles.push([a, b, c]) } else { mesh.triangles.push([a, c, b]) }
+}

@@ -1,0 +1,90 @@
+namespace redfacet
+
+/// How `registration_ransac` searches.
+pub struct RansacOptions {
+    /// Pairs closer than this after alignment count as agreeing.
+    pub max_distance: f64
+    /// The sides of a sampled triangle must have lengths this similar on both clouds.
+    pub edge_length_ratio: f64 = 0.9
+    pub max_iteration: u64 = 100000
+    /// Stop once a better result is this unlikely.
+    pub confidence: f64 = 0.999
+    pub seed: u64 = 0
+}
+
+/// The rigid motion that best moves the source points of `pairs` onto their target points, in the
+/// least squares sense. `.None` with fewer than three pairs.
+pub fn rigid_from_pairs(source: PointCloud, target: PointCloud, pairs: [[u32; 2]]) -> Option<math.DMat4> {
+    if pairs.len() < 3u64 { return .None }
+    let list: Vec<[u32; 2]> = Vec.with_capacity<[u32; 2]>(pairs.len())
+    for p in pairs { list.push(p) }
+    fit_rigid(source, target, Registration {
+        transformation: math.DMat4.from_translation(vec3(0.0, 0.0, 0.0)),
+        fitness: 0.0,
+        inlier_rmse: 0.0,
+        correspondences: list,
+        iterations: 0u64,
+    })
+}
+
+/// Aligns two clouds from any starting pose, given candidate pairs (see `match_features`): fits a
+/// motion to three random pairs, many times, and keeps the one most pairs agree with (Fischler and
+/// Bolles, 1981). Refine the result with `registration_icp`.
+pub fn registration_ransac(source: PointCloud, target: PointCloud, pairs: [[u32; 2]], options: RansacOptions) -> Registration needs { std.tasks.Tasks } fails { Error } {
+    if !(options.max_distance > 0.0) { fail .InvalidArgument { message: "max_distance must be positive" } }
+    let n = pairs.len()
+    if n < 3u64 { fail .InvalidArgument { message: "RANSAC needs at least three pairs" } }
+    for p in pairs {
+        if p[0].to_u64() >= source.len() || p[1].to_u64() >= target.len() {
+            fail .InvalidArgument { message: "a pair points outside its cloud" }
+        }
+    }
+    let rng = Rng.new(options.seed)
+    let limit = options.max_distance * options.max_distance
+    let best = math.DMat4.from_translation(vec3(0.0, 0.0, 0.0))
+    let best_count = 0u64
+    let needed = options.max_iteration
+    let tried = 0u64
+    while tried < needed {
+        tried += 1u64
+        let sample: [[u32; 2]; 3] = [pairs[rng.below(n)], pairs[rng.below(n)], pairs[rng.below(n)]]
+        if !similar_triangles(source, target, sample, options.edge_length_ratio) { continue }
+        let .Some(motion) = rigid_from_pairs(source, target, sample) else { continue }
+        let count = 0u64
+        for p in pairs {
+            if motion.transform_point3(source.points[p[0].to_u64()]).distance_sq(target.points[p[1].to_u64()]) <= limit { count += 1u64 }
+        }
+        if count > best_count {
+            best_count = count
+            best = motion
+            let share = count.to_f64() / n.to_f64()
+            let all_good = share * share * share
+            if all_good < 1.0 {
+                let enough = (1.0 - options.confidence).ln() / (1.0 - all_good).ln()
+                if enough >= 0.0 && enough < needed.to_f64() { needed = enough.ceil().to_u64() }
+            } else {
+                needed = tried
+            }
+        }
+    }
+    // fit again to everything that agreed
+    let agreeing: Vec<[u32; 2]> = []
+    for p in pairs {
+        if best.transform_point3(source.points[p[0].to_u64()]).distance_sq(target.points[p[1].to_u64()]) <= limit { agreeing.push(p) }
+    }
+    if rigid_from_pairs(source, target, agreeing.view_of()) is .Some(refit) { best = refit }
+    let result = evaluate_registration(source, target, options.max_distance, best)?
+    result.iterations = tried
+    result
+}
+
+priv fn similar_triangles(source: PointCloud, target: PointCloud, sample: [[u32; 2]; 3], ratio: f64) -> bool {
+    for k in 0u64..3u64 {
+        let a = sample[k]
+        let b = sample[(k + 1u64) % 3u64]
+        let s = source.points[a[0].to_u64()].distance(source.points[b[0].to_u64()])
+        let t = target.points[a[1].to_u64()].distance(target.points[b[1].to_u64()])
+        if !(s > 0.0 && s >= t * ratio && t >= s * ratio) { return false }
+    }
+    true
+}
