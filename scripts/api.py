@@ -1,4 +1,7 @@
-"""Writes docs/api.md from the public declarations and their `///` comments."""
+"""Writes docs/api.md from the public declarations and their `///` comments.
+
+Structs list their public fields and enums their variants.
+"""
 import glob
 import re
 
@@ -6,23 +9,45 @@ SECTIONS = [("Library (`redfacet`)", "core/src/*.blood"), ("Viewer (`viz`)", "vi
 DECLARATION = re.compile(r"^pub (?:shareable )?(fn|struct|enum|const|extern service) ")
 
 
+def members(kind, lines):
+    """The public fields or the variants in the body that starts at `lines`, with their comments."""
+    doc = []
+    for line in lines:
+        text = line.strip()
+        if line.startswith("}"):
+            return
+        if text.startswith("///"):
+            doc.append(text[3:].strip())
+            continue
+        field = kind == "struct" and text.startswith("pub ")
+        variant = kind == "enum" and re.match(r"    [A-Z]", line)
+        if field or variant:
+            yield text.removeprefix("pub ").rstrip(","), " ".join(doc)
+        doc = []
+
+
 def declarations(path):
     lines = open(path).read().split("\n")
     doc = []
-    for line in lines:
+    for number, line in enumerate(lines):
         if line.startswith("///"):
             doc.append(line[3:].strip())
             continue
         if line.startswith("@"):
             continue
-        if DECLARATION.match(line):
+        found = DECLARATION.match(line)
+        if found:
             if line.startswith("pub const"):
                 signature = line.split(" = ")[0]
             else:
                 # `needs { .. }` and `fails { .. }` hold braces that are part of the signature
                 rows = re.findall(r" (?:needs|fails) \{[^}]*\}", line)
                 signature = re.sub(r" (?:needs|fails) \{[^}]*\}", "", line).split(" {")[0] + "".join(rows)
-            yield signature.removeprefix("pub "), " ".join(doc)
+            kind = found.group(1)
+            inner = []
+            if kind in ("struct", "enum") and line.rstrip().endswith("{"):
+                inner = list(members(kind, lines[number + 1:]))
+            yield signature.removeprefix("pub "), " ".join(doc), inner
         doc = []
 
 
@@ -37,8 +62,10 @@ def main():
             if not found:
                 continue
             out += ["", f"### {path.rsplit('/', 1)[1].removesuffix('.blood')}", ""]
-            for signature, doc in found:
+            for signature, doc, inner in found:
                 out.append(f"- `{signature}`" + (f"  \n  {doc}" if doc else ""))
+                for member, note in inner:
+                    out.append(f"  - `{member}`" + (f": {note}" if note else ""))
     open("docs/api.md", "w").write("\n".join(out) + "\n")
 
 

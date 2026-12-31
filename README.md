@@ -12,7 +12,7 @@
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-555)
 ![License](https://img.shields.io/badge/license-MIT-2ea44f)
 
-[**Performance**](#-performance) · [**Algorithms**](#-algorithms-step-by-step) · [**Quick start**](#-quick-start) · [**API**](docs/api.md)
+[**Performance**](#-performance) · [**Algorithms**](#-algorithms-step-by-step) · [**Quick start**](#-quick-start) · [**Guide**](docs/guide.md) · [**API**](docs/api.md) · [**Website**](https://leomariga.github.io/redfacet/)
 
 </div>
 
@@ -162,6 +162,8 @@ Only Docker is needed:
 
 ```sh
 make build-image && make check test
+make check-docs     # compile and run the guide's examples
+make site           # documentation website, in build/site
 make media          # animations
 make bench          # benchmarks
 ```

@@ -1,7 +1,7 @@
 # Everything runs in the development container; nothing needs installing on the host but Docker.
 RUN := docker compose run --rm -T dev
 
-.PHONY: build-image check test media bench api shell
+.PHONY: build-image check check-docs test media bench api site shell
 
 build-image:
 	docker compose build dev
@@ -11,6 +11,17 @@ check:
 
 test:
 	$(RUN) blood test
+
+# Builds the documentation site into build/site.
+site:
+	$(PY) scripts/site.py
+
+PY := docker run --rm --user 1000:1000 -v "$(CURDIR)":/work -w /work python:3.12-slim-bookworm python -I
+
+# Compiles and runs every example of docs/guide.md.
+check-docs:
+	$(PY) scripts/guide_check.py
+	$(RUN) sh -c 'mkdir /tmp/g && cp -r core view /tmp/g/ && cp -r build/guide-check /tmp/g/app && cd /tmp/g && printf "Workspace {\\n    toolchain: \"0.0.28\"\\n    members: [\"core\", \"view\", \"app\"]\\n}\\n" > workspace.blood && blood pkg lock && xvfb-run -a -s "-screen 0 1280x1024x24" blood run --release app.main'
 
 shell:
 	docker compose run --rm dev bash

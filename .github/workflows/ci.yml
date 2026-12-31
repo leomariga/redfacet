@@ -21,6 +21,7 @@ jobs:
       - run: make build-image
       - run: make check
       - run: make test
+      - run: make check-docs
       # renders every picture, which exercises the viewer and OpenGL off screen
       - run: make media
 
