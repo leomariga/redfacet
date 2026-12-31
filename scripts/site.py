@@ -11,6 +11,8 @@ REPO = "https://github.com/leomariga/redfacet"
 TAGLINE = "Stupidly fast 3D data processing and visualization library, written in Blood"
 DESCRIPTION = ("redfacet is a fast open-source library for point clouds and triangle meshes: ICP and FPFH "
                "registration, RANSAC, DBSCAN, Poisson surface reconstruction, decimation and a 3D viewer.")
+# Proves ownership of the site to Google Search Console; removing it undoes the verification.
+GOOGLE_VERIFICATION = "googled1cca546bc0b165c.html"
 PAGES = [("index.html", "Home"), ("guide.html", "Guide"), ("api.html", "API"), ("benchmarks.html", "Benchmarks")]
 
 ALGORITHMS = [
@@ -269,6 +271,7 @@ def main():
     shutil.copytree("docs/media", f"{OUT}/media")
     write("style.css", STYLE)
     write(".nojekyll", "")
+    write(GOOGLE_VERIFICATION, f"google-site-verification: {GOOGLE_VERIFICATION}\n")
     write("index.html", page("index.html", "redfacet: fast 3D point cloud and mesh processing library", DESCRIPTION, home()))
     write("guide.html", page("guide.html", "Guide · redfacet",
                              "Install redfacet and process point clouds and meshes: filtering, segmentation, "
