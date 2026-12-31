@@ -4,7 +4,7 @@
 
 # redfacet
 
-### Stupidly fast 3D data processing and visualization library, written in [Blood](https://github.com/anomalyco/blood)
+### Ridiculously fast 3D data processing and visualization library, written in [Blood](https://github.com/anomalyco/blood)
 
 [![CI](https://github.com/leomariga/redfacet/actions/workflows/ci.yml/badge.svg)](https://github.com/leomariga/redfacet/actions/workflows/ci.yml)
 ![Version](https://img.shields.io/badge/version-0.1.0-cc2f49)
@@ -25,7 +25,7 @@ implements most of the common 3D processing methods, such as:
 - Poisson surface reconstruction
 - mesh decimation, smoothing and subdivision
 
-**redfacet** is stupidly fast: while other libraries are still reading your STL, it has probably already
+**redfacet** is ridiculously fast: while other libraries are still reading your STL, it has probably already
 finished the job. Have a look!
 
 ## ⚡ Performance

@@ -8,7 +8,7 @@ import shutil
 OUT = "build/site"
 URL = "https://leomariga.github.io/redfacet/"
 REPO = "https://github.com/leomariga/redfacet"
-TAGLINE = "Stupidly fast 3D data processing and visualization library, written in Blood"
+TAGLINE = "Ridiculously fast 3D data processing and visualization library, written in Blood"
 DESCRIPTION = ("redfacet is a fast open-source library for point clouds and triangle meshes: ICP and FPFH "
                "registration, RANSAC, DBSCAN, Poisson surface reconstruction, decimation and a 3D viewer.")
 # Proves ownership of the site to Google Search Console; removing it undoes the verification.

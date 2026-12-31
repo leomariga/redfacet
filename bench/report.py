@@ -85,10 +85,40 @@ PANELS = [
 ]
 
 
-def panels(times, found):
+def quality(checks, op):
+    """What the README figure says about the result of an operation, and whether it is worse.
+
+    The numbers are the ones `make bench` compares: redfacet against Open3D (SciPy for neighbours).
+    """
+    ours = checks[op]["redfacet"]
+    theirs = checks[op].get("Open3D", checks[op].get("SciPy"))
+    if op == "global_registration":
+        return f"rotation error {ours:.2f}° vs {theirs:.2f}° (Open3D)", ours > theirs
+    if op == "poisson":
+        return f"surface error {ours:.4f} vs {theirs:.4f} (Open3D)", ours > theirs
+    if op == "ransac_plane":
+        return f"✓ inliers {ours:,.0f} vs {theirs:,.0f} (Open3D)", False
+    if op == "decimation":
+        return f"✓ surface area {ours:.2f} vs {theirs:.2f} (Open3D)", False
+    return "✓ " + {
+        "read_stl": "same triangle count as Open3D",
+        "read_obj": "same triangle count as Open3D",
+        "normals": "normals match Open3D",
+        "vertex_normals": "normals match Open3D",
+        "statistical_outliers": "same points kept as Open3D",
+        "voxel_downsample": "same voxel count as Open3D",
+        "loop_subdivision": "same surface area as Open3D",
+        "taubin_smoothing": "same surface area as Open3D",
+        "poisson_disk": "same sample count as Open3D",
+        "fpfh": "descriptors match Open3D",
+        "knn": "same distances as SciPy",
+    }[op], False
+
+
+def panels(times, found, checks):
     """Small multiples: the time of every library in each of the main operations."""
     plt.rcParams.update({"font.family": "DejaVu Sans", "text.color": INK})
-    fig, axes = plt.subplots(5, 3, figsize=(10, 12), dpi=170)
+    fig, axes = plt.subplots(5, 3, figsize=(10, 13), dpi=170)
     fig.patch.set_facecolor(SURFACE)
     for ax, (op, title) in zip(axes.flat, PANELS):
         rows = dict(found[op])
@@ -113,16 +143,26 @@ def panels(times, found):
         ax.set_ylim(5.5, -0.5)  # room for six libraries in every panel, so bars keep one thickness
         ax.set_xticks([])
         ax.tick_params(length=0)
-        ax.set_title(title, loc="left", fontsize=10.5, fontweight="bold", color=INK, pad=6)
+        ax.set_title(title, loc="left", fontsize=10.5, fontweight="bold", color=INK, pad=18)
+        note, worse = quality(checks, op)
+        ax.annotate(note, (0, 1), xycoords="axes fraction", xytext=(0, 5), textcoords="offset points",
+                    fontsize=8, color="#9a6700" if worse else "#1a7f37")
         for side, spine in ax.spines.items():
             spine.set_visible(side == "left")
             spine.set_color(GRID)
     fig.suptitle("Time per operation, shorter is better", x=0.015, ha="left", fontsize=14, fontweight="bold", color=INK)
-    fig.tight_layout(rect=(0, 0, 1, 0.975), h_pad=1.6, w_pad=1.4)
+    fig.tight_layout(rect=(0, 0.025, 1, 0.955), h_pad=1.6, w_pad=1.4)
+    fig.text(0.015, 0.008, "Green and amber lines: quality of redfacet's result next to the reference's. "
+             "Other libraries are timed only.", fontsize=8.5, color=MUTED)
+    logo = plt.imread("docs/media/blood.png")
+    corner = fig.add_axes((0.79, 0.955, 0.19, 0.19 * 10 / 13 * logo.shape[0] / logo.shape[1]))
+    corner.imshow(logo)
+    corner.axis("off")
+    fig.text(0.782, 0.971, "written in", ha="right", fontsize=10, color=MUTED)
     fig.savefig("docs/media/performance.png", facecolor=SURFACE)
 
 
-def other_libraries(times):
+def other_libraries(times, checks):
     """The section comparing with more libraries, if `make bench-others` has been run."""
     paths = ["build/bench/others.txt", "build/bench/pcl.txt"]
     if not all(os.path.exists(p) for p in paths):
@@ -138,7 +178,7 @@ def other_libraries(times):
         for library, ms in times[op].items():  # measured by `make bench` in the reference image
             if library not in ("redfacet", "Open3D"):
                 found[op][library] = ms
-    panels(times, found)
+    panels(times, found, checks)
     lines = [
         "", "## Other libraries", "",
         "The main operations against specialised libraries, in milliseconds. The last column compares "
@@ -233,7 +273,7 @@ def main():
         "- File reading times include the operating system cache, not the disk.",
         "- A machine with more cores would change the ratios: run `make bench` on yours.", "",
     ]
-    lines += other_libraries(times)
+    lines += other_libraries(times, checks)
     with open("docs/benchmarks.md", "w") as f:
         f.write("\n".join(lines))
 
