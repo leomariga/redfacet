@@ -10,5 +10,5 @@ First release.
 - k-d tree, ICP and FPFH global registration, voxel grids.
 - Poisson surface reconstruction.
 - PLY, PCD, XYZ, PTS, OBJ, STL and OFF files.
-- Viewer with an orbit camera, and off-screen rendering to PNG, on Linux, with first (untested)
-  support for macOS and Windows.
+- Viewer with an orbit camera, and off-screen rendering to PNG, on Linux, with first
+  support for macOS and Windows (built and tested in CI; drawing not yet verified there).

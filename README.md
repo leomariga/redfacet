@@ -67,8 +67,8 @@ sudo apt install clang libglfw3-dev libgl-dev     # Debian and Ubuntu
 | System | Viewer needs | Status |
 |---|---|---|
 | 🐧 Linux | `libglfw3-dev`, OpenGL 3.3 | ✅ tested |
-| 🍎 macOS 15+, Apple Silicon | Xcode Command Line Tools, `brew install glfw` | 🧪 not yet tested on a Mac |
-| 🪟 Windows 10/11 x86-64 | LLVM and Visual Studio Build Tools ([Blood guide](https://github.com/anomalyco/blood/blob/main/docs/windows-bootstrap.md)); GLFW is included | 🧪 experimental, not yet tested on Windows |
+| 🍎 macOS 15+, Apple Silicon | Xcode Command Line Tools, `brew install glfw` | 🧪 builds and passes tests in CI; window not yet tried on a real Mac |
+| 🪟 Windows 10/11 x86-64 | LLVM and Visual Studio Build Tools ([Blood guide](https://github.com/anomalyco/blood/blob/main/docs/windows-bootstrap.md)); GLFW is included | 🧪 experimental: builds and passes tests in CI; window not yet tried on a real machine |
 
 Create `package.blood`:
 
